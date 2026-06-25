@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>个人主页</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <div id="app">
+        <!-- Auth view -->
+        <div id="auth-view" class="auth-view hidden">
+            <div class="auth-card">
+                <h1>个人主页</h1>
+                <div class="tabs">
+                    <button id="tab-login" class="active">登录</button>
+                    <button id="tab-register">注册</button>
+                </div>
+                <form id="login-form">
+                    <input type="text" id="login-uid" placeholder="用户 ID / 用户名" required>
+                    <input type="password" id="login-password" placeholder="密码" required>
+                    <label><input type="checkbox" id="login-remember"> 记住我</label>
+                    <button type="submit">登录</button>
+                    <p class="error" id="login-error"></p>
+                </form>
+                <form id="register-form" class="hidden">
+                    <input type="text" id="reg-uid" placeholder="用户 ID（3-32位）" required>
+                    <input type="text" id="reg-username" placeholder="显示用户名" required>
+                    <input type="password" id="reg-password" placeholder="密码（至少6位）" required>
+                    <input type="password" id="reg-password2" placeholder="确认密码" required>
+                    <button type="submit">注册</button>
+                    <p class="error" id="register-error"></p>
+                </form>
+            </div>
+        </div>
+
+        <!-- Main view -->
+        <div id="main-view" class="hidden">
+            <nav class="top-nav">
+                <button id="toggle-bookmarks">书签 ▼</button>
+                <div class="user-menu">
+                    <img id="nav-avatar" src="" alt="avatar">
+                    <span id="nav-username"></span>
+                    <div class="dropdown">
+                        <a href="#" id="menu-settings">个人设置</a>
+                        <a href="#" id="menu-logout">退出登录</a>
+                    </div>
+                </div>
+            </nav>
+
+            <div id="bookmarks-panel" class="bookmarks-panel hidden">
+                <div class="bookmarks-toolbar">
+                    <button id="btn-add-bookmark">+ 添加书签</button>
+                    <button id="btn-edit-bookmarks">编辑排序</button>
+                </div>
+                <div id="bookmarks-list" class="bookmarks-list"></div>
+            </div>
+
+            <main class="main-content">
+                <section class="post-form card">
+                    <textarea id="post-content" placeholder="分享点什么..."></textarea>
+                    <div class="post-actions">
+                        <input type="file" id="post-images" multiple accept="image/*">
+                        <button id="btn-publish">发布</button>
+                    </div>
+                    <div id="post-preview" class="image-preview"></div>
+                </section>
+
+                <section id="posts-feed" class="posts-feed"></section>
+            </main>
+        </div>
+
+        <!-- Settings modal -->
+        <div id="settings-modal" class="modal hidden">
+            <div class="modal-content card">
+                <h2>个人设置</h2>
+                <form id="settings-form">
+                    <label>用户 ID</label>
+                    <input type="text" id="set-uid">
+                    <label>用户名</label>
+                    <input type="text" id="set-username">
+                    <label>个人简介</label>
+                    <textarea id="set-bio"></textarea>
+                    <label>头像</label>
+                    <input type="file" id="set-avatar" accept="image/*">
+                    <img id="set-avatar-preview" src="" alt="avatar preview" class="avatar-preview">
+                    <button type="submit">保存</button>
+                    <button type="button" id="btn-close-settings">取消</button>
+                </form>
+                <hr>
+                <form id="password-form">
+                    <label>旧密码</label>
+                    <input type="password" id="set-old-password">
+                    <label>新密码</label>
+                    <input type="password" id="set-new-password">
+                    <button type="submit">修改密码</button>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <script src="/static/app.js"></script>
+</body>
+</html>
