@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=PersonalHomepage
+Exec=python3 /opt/phs/main.py
+Hidden=false
+NoDisplay=false
+X-GNOME-Autostart-enabled=true
