@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>资源浏览（游客）</title>
+    <title>资源浏览</title>
     <link rel="icon" href="/static/favicon.ico">
     <link rel="stylesheet" href="/static/style.css">
     <link rel="stylesheet" href="/static/everything/index.css">
@@ -47,7 +47,7 @@
 </head>
 <body>
     <div class="guest-banner">
-        <span class="guest-banner-text" id="guest-banner-text">游客模式 · 仅可浏览公开资源</span>
+        <span class="guest-banner-text" id="guest-banner-text">游客模式</span>
         <button class="guest-exit-btn" id="guest-exit">退出游客</button>
     </div>
 
@@ -70,7 +70,7 @@
         </div>
 
         <div id="mounts-section">
-            <div class="section-title">可用挂载点（公开资源）</div>
+            <div class="section-title">可用资源</div>
             <div class="mount-grid" id="mount-grid"></div>
         </div>
 
@@ -87,7 +87,7 @@
             // 可选：从匿名状态接口填充显示名
             fetch('/api/anonymous_status').then(function (r) { return r.json(); }).then(function (d) {
                 if (d.success && d.label) {
-                    text.textContent = d.label + '模式 · 仅可浏览公开资源';
+                    text.textContent = d.label + '模式';
                 }
             }).catch(function () {});
             document.getElementById('guest-exit').onclick = function () {
