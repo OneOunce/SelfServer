@@ -224,8 +224,9 @@ const app = {
                 if (wrap) wrap.style.display = 'block';
                 const btn = document.getElementById('guest-login-btn');
                 if (btn) {
-                    btn.textContent = (status.label ? status.label + '：' : '') + '浏览公开资源';
+                    btn.textContent = '匿名访问';
                     btn.onclick = () => this.anonymousLogin();
+                    btn.onmouseenter = () => this.anonymousLogin();
                 }
             }
         } catch (e) {
