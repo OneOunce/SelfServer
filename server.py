@@ -451,6 +451,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/anonymous_login":
                 self.api_anonymous_login()
                 return
+            # 退出登录也允许游客调用：游客必须能够退出匿名会话
+            if path == "/api/logout":
+                self.api_logout()
+                return
             # 游客会话只能浏览，禁止任何写操作
             _u = self._current_user()
             if _u and _u.get("is_guest"):

@@ -226,7 +226,6 @@ const app = {
                 if (btn) {
                     btn.textContent = '匿名访问';
                     btn.onclick = () => this.anonymousLogin();
-                    btn.onmouseenter = () => this.anonymousLogin();
                 }
             }
         } catch (e) {
