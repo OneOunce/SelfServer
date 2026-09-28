@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>资源 - 我的书页</title>
+    <link rel="icon" href="/static/favicon.ico">
+    <link rel="stylesheet" href="/static/style.css">
+    <link rel="stylesheet" href="/static/everything/index.css">
+</head>
+<body>
+    <header class="everything-header">
+        <h1>资源</h1>
+        <div class="everything-search-wrap">
+            <input type="text" id="search-input" placeholder="搜索所有挂载点中的文件或文件夹..." autocomplete="off">
+            <span class="search-clear" id="search-clear">×</span>
+        </div>
+        <a class="home-link" href="/">返回主页</a>
+    </header>
+
+    <main class="everything-body">
+        <div id="search-results" class="search-results-panel">
+            <div class="search-results-header">
+                <span class="search-results-title">搜索结果</span>
+                <span class="search-results-count" id="search-count"></span>
+                <button class="search-results-close" onclick="closeSearchResults()">×</button>
+            </div>
+            <div id="search-results-content"></div>
+        </div>
+
+        <div id="mounts-section" class="everything-section">
+            <div class="section-title">可用挂载点</div>
+            <div class="mount-grid" id="mount-grid"></div>
+        </div>
+
+        <div id="empty-state" class="empty-state everything-section hidden">
+            <div class="empty-icon">📂</div>
+            <div>暂无可用挂载点</div>
+            <div style="font-size:13px;margin-top:8px;">请联系管理员分配资源</div>
+        </div>
+    </main>
+
+    <script src="everything.js"></script>
+    <script src="index.js"></script>
+</body>
+</html>
