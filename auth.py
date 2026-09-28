@@ -1,5 +1,6 @@
 """Authentication and session management."""
 from datetime import datetime, timedelta, timezone
+from typing import Dict, List, Optional, Tuple
 
 from crypto import (
     generate_remember_token,
@@ -9,7 +10,7 @@ from crypto import (
     verify_cookie,
     verify_password,
 )
-from db import Database
+from db import Database, GUEST_UID
 from utils import sanitize_uid
 
 
@@ -19,7 +20,7 @@ SESSION_DAYS = 7
 REMEMBER_DAYS = 30
 
 
-def _parse_cookies(cookie_header: str | None) -> dict[str, str]:
+def _parse_cookies(cookie_header: Optional[str]) -> Dict[str, str]:
     if not cookie_header:
         return {}
     cookies = {}
@@ -30,7 +31,7 @@ def _parse_cookies(cookie_header: str | None) -> dict[str, str]:
     return cookies
 
 
-def register(db: Database, uid: str, username: str, password: str) -> tuple[bool, str]:
+def register(db: Database, uid: str, username: str, password: str) -> Tuple[bool, str]:
     try:
         uid = sanitize_uid(uid)
     except ValueError as e:
@@ -47,7 +48,7 @@ def register(db: Database, uid: str, username: str, password: str) -> tuple[bool
     return False, "注册失败"
 
 
-def login(db: Database, uid_or_username: str, password: str, remember: bool = False) -> tuple[str | None, str | None, str]:
+def login(db: Database, uid_or_username: str, password: str, remember: bool = False) -> Tuple[Optional[str], Optional[str], str]:
     user = db.get_user_by_uid(uid_or_username.lower().strip())
     if not user:
         user = db.get_user_by_username(uid_or_username.strip())
@@ -69,20 +70,31 @@ def login(db: Database, uid_or_username: str, password: str, remember: bool = Fa
     return sid, remember_token, "登录成功"
 
 
-def logout(db: Database, sid: str | None, remember_token: str | None):
+def logout(db: Database, sid: Optional[str], remember_token: Optional[str]):
     if sid:
         db.delete_session(sid)
     if remember_token:
         db.delete_remember_token(remember_token)
 
 
-def get_current_user(db: Database, cookie_header: str | None) -> dict | None:
+def login_guest(db: Database) -> str:
+    """为保留的游客账号创建一次性会话，返回 sid（无密码，不签发 remember）。"""
+    sid = generate_session_id()
+    expires = datetime.now(timezone.utc) + timedelta(days=SESSION_DAYS)
+    db.create_session(sid, GUEST_UID, int(expires.timestamp() * 1000), remember=False)
+    return sid
+
+
+def get_current_user(db: Database, cookie_header: Optional[str]) -> Optional[dict]:
     cookies = _parse_cookies(cookie_header)
     sid = cookies.get(SESSION_COOKIE)
     if sid:
         sess = db.get_session(sid)
         if sess:
-            return db.get_user_by_uid(sess["uid"])
+            user = db.get_user_by_uid(sess["uid"])
+            if user:
+                user["is_admin"] = bool(user.get("is_admin", 0)) or db.is_admin(user["uid"])
+            return user
 
     remember = cookies.get(REMEMBER_COOKIE)
     if remember:
@@ -96,11 +108,19 @@ def get_current_user(db: Database, cookie_header: str | None) -> dict | None:
                 db.create_session(sid, user["uid"], int(expires.timestamp() * 1000), remember=True)
                 # Return both user and new sid so handler can update cookie
                 user["_new_sid"] = sid
+                user["is_admin"] = bool(user.get("is_admin", 0)) or db.is_admin(user["uid"])
                 return user
     return None
 
 
-def set_auth_cookies(headers: list, sid: str, remember_token: str | None = None):
+def require_admin(db: Database, cookie_header: Optional[str]) -> Optional[dict]:
+    user = get_current_user(db, cookie_header)
+    if user and (user.get("is_admin") or db.is_admin(user["uid"])):
+        return user
+    return None
+
+
+def set_auth_cookies(headers: List, sid: str, remember_token: Optional[str] = None):
     max_age_session = SESSION_DAYS * 24 * 3600
     headers.append(("Set-Cookie", f"{SESSION_COOKIE}={sid}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age_session}"))
     if remember_token:

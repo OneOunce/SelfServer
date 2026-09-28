@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>资源浏览（游客）</title>
+    <link rel="icon" href="/static/favicon.ico">
+    <link rel="stylesheet" href="/static/style.css">
+    <link rel="stylesheet" href="/static/everything/index.css">
+</head>
+<body>
+    <div class="guest-banner" style="background:#2b6cb0;color:#fff;padding:8px 16px;display:flex;align-items:center;justify-content:space-between;font-size:14px;">
+        <span id="guest-banner-text">游客模式 · 仅可浏览公开资源</span>
+        <button id="guest-exit" style="background:#fff;color:#2b6cb0;border:none;border-radius:4px;padding:4px 12px;cursor:pointer;">退出游客</button>
+    </div>
+
+    <header class="everything-header">
+        <h1>资源</h1>
+        <div class="everything-search-wrap">
+            <input type="text" id="search-input" placeholder="搜索所有公开挂载点中的文件或文件夹..." autocomplete="off">
+            <span class="search-clear" id="search-clear">×</span>
+        </div>
+    </header>
+
+    <main class="everything-body">
+        <div id="search-results" class="search-results-panel">
+            <div class="search-results-header">
+                <span class="search-results-title">搜索结果</span>
+                <span class="search-results-count" id="search-count"></span>
+                <button class="search-results-close" onclick="closeSearchResults()">×</button>
+            </div>
+            <div id="search-results-content"></div>
+        </div>
+
+        <div id="mounts-section">
+            <div class="section-title">可用挂载点（公开资源）</div>
+            <div class="mount-grid" id="mount-grid"></div>
+        </div>
+
+        <div id="empty-state" class="empty-state hidden">
+            <div class="empty-icon">📂</div>
+            <div>暂无可用挂载点</div>
+            <div style="font-size:13px;margin-top:8px;">请联系管理员分配公开资源</div>
+        </div>
+    </main>
+
+    <script>
+        (function () {
+            var text = document.getElementById('guest-banner-text');
+            // 可选：从匿名状态接口填充显示名
+            fetch('/api/anonymous_status').then(function (r) { return r.json(); }).then(function (d) {
+                if (d.success && d.label) {
+                    text.textContent = d.label + '模式 · 仅可浏览公开资源';
+                }
+            }).catch(function () {});
+            document.getElementById('guest-exit').onclick = function () {
+                fetch('/api/logout', { method: 'POST', credentials: 'same-origin' })
+                    .finally(function () { window.location.href = '/'; });
+            };
+        })();
+    </script>
+    <script src="everything.js"></script>
+    <script src="index.js"></script>
+</body>
+</html>

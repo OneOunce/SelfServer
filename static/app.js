@@ -16,16 +16,91 @@ const API = {
     del: (path) => API.request('DELETE', path),
 };
 
+function timestampToDatetimeLocal(ts) {
+    const d = ts ? new Date(ts * 1000) : new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function datetimeLocalToTimestamp(value) {
+    if (!value) return null;
+    return Math.floor(new Date(value).getTime() / 1000);
+}
+
+function formatPostTime(ts) {
+    return new Date((ts || 0) * 1000).toLocaleString();
+}
+
+
 const app = {
     user: null,
-    bookmarks: [],
-    posts: [],
-    editingBookmarks: false,
+    coverExpanded: false,
+    coverNaturalHeight: 380,
+    globalEditor: null,
+    searchManager: null,
+    bookmarksManager: null,
+    postsManager: null,
+    resourcesManager: null,
 
-    init() {
+    async init() {
+        await this.loadComponents();
+        await this.initGlobalEditor();
+        this.searchManager = new SearchManager(this);
+        this.bookmarksManager = new BookmarksManager(this);
+        this.postsManager = new PostsManager(this);
+        this.postsManager.init();
+        this.resourcesManager = new ResourcesManager(this);
         this.bindAuth();
+        this.bindGuestLogin();
         this.bindMain();
+        this.bindPostEditor();
         this.checkSession();
+    },
+
+    async loadComponent(id, url) {
+        const el = document.getElementById(id);
+        if (!el) return;
+        const res = await fetch(url);
+        const html = await res.text();
+        const parser = new DOMParser();
+        const doc = parser.parseFromString(html, 'text/html');
+
+        const links = Array.from(doc.querySelectorAll('link[rel="stylesheet"]'));
+        for (const link of links) {
+            const href = link.getAttribute('href');
+            if (!href || document.querySelector(`link[href="${href}"]`)) continue;
+            const newLink = document.createElement('link');
+            newLink.rel = 'stylesheet';
+            newLink.href = href;
+            document.head.appendChild(newLink);
+        }
+
+        const scripts = Array.from(doc.querySelectorAll('script[src]'));
+        for (const script of scripts) {
+            const src = script.getAttribute('src');
+            if (!src || document.querySelector(`script[src="${src}"]`)) continue;
+            await new Promise((resolve, reject) => {
+                const newScript = document.createElement('script');
+                newScript.src = src;
+                newScript.onload = resolve;
+                newScript.onerror = () => reject(new Error(`Failed to load ${src}`));
+                document.head.appendChild(newScript);
+            });
+        }
+
+        links.forEach(link => link.remove());
+        scripts.forEach(script => script.remove());
+        el.innerHTML = doc.body.innerHTML;
+    },
+
+    async loadComponents() {
+        await Promise.all([
+            this.loadComponent('search-component', '/static/components/search.html'),
+            this.loadComponent('bookmarks-component', '/static/components/bookmarks.html'),
+            this.loadComponent('resources-component', '/static/components/resources.html'),
+            this.loadComponent('editor-component', '/static/components/editor.html'),
+            this.loadComponent('posts-component', '/static/components/posts.html'),
+        ]);
     },
 
     bindAuth() {
@@ -46,6 +121,11 @@ const app = {
         const data = await API.get('/api/me');
         if (data.success) {
             this.user = data.user;
+            if (this.user.is_guest) {
+                // 游客直接跳转到资源浏览主页，不进入个人主页
+                window.location.href = '/browse/';
+                return;
+            }
             this.showMain();
         } else {
             this.showAuth();
@@ -61,9 +141,50 @@ const app = {
         document.getElementById('auth-view').classList.add('hidden');
         document.getElementById('main-view').classList.remove('hidden');
         document.getElementById('nav-username').textContent = this.user.username;
-        document.getElementById('nav-avatar').src = this.user.avatar || '';
-        this.loadBookmarks();
-        this.loadPosts();
+        document.getElementById('nav-bio').textContent = this.user.bio || '';
+        this.renderAvatar('nav-avatar', 'nav-avatar-fallback', this.user.avatar, this.user.username);
+        this.renderCover(this.user.cover);
+        const menuAdmin = document.getElementById('menu-admin');
+        if (menuAdmin) menuAdmin.classList.toggle('hidden', !this.user.is_admin);
+        this.searchManager.load();
+        this.bookmarksManager.load();
+        this.resourcesManager.render();
+        this.postsManager.load();
+    },
+
+    normalizeImageUrl(path) {
+        if (!path) return '';
+        if (path.startsWith('http://') || path.startsWith('https://') || path.startsWith('/')) return path;
+        return `/data/images/${path}`;
+    },
+
+    attachmentDownloadUrl(path) {
+        if (!path) return '';
+        let rel = path;
+        if (rel.startsWith('/data')) rel = rel.slice('/data'.length);
+        if (!rel.startsWith('/')) rel = '/' + rel;
+        return `/api/download?path=${encodeURIComponent(rel)}`;
+    },
+
+    renderAvatar(imgId, fallbackId, avatar, name) {
+        const img = document.getElementById(imgId);
+        const fallback = document.getElementById(fallbackId);
+        if (avatar) {
+            img.src = this.normalizeImageUrl(avatar);
+            img.classList.remove('hidden');
+            fallback.classList.add('hidden');
+        } else {
+            img.src = '';
+            img.classList.add('hidden');
+            fallback.classList.remove('hidden');
+            fallback.textContent = (name || '?').charAt(0);
+        }
+    },
+
+    escapeHtml(text) {
+        const div = document.createElement('div');
+        div.textContent = text;
+        return div.innerHTML;
     },
 
     async login() {
@@ -95,175 +216,286 @@ const app = {
         }
     },
 
+    async bindGuestLogin() {
+        try {
+            const status = await API.get('/api/anonymous_status');
+            if (status.success && status.enabled) {
+                const wrap = document.getElementById('guest-login-wrap');
+                if (wrap) wrap.style.display = 'block';
+                const btn = document.getElementById('guest-login-btn');
+                if (btn) {
+                    btn.textContent = (status.label ? status.label + '：' : '') + '浏览公开资源';
+                    btn.onclick = () => this.anonymousLogin();
+                }
+            }
+        } catch (e) {
+            // 忽略：不显示游客入口
+        }
+    },
+
+    async anonymousLogin() {
+        const data = await API.post('/api/anonymous_login');
+        if (data.success) {
+            window.location.href = '/browse/';
+        } else {
+            const el = document.getElementById('login-error');
+            if (el) el.textContent = data.error || data.message || '游客登录失败';
+        }
+    },
+
     async logout() {
         await API.post('/api/logout');
         this.showAuth();
     },
 
-    bindMain() {
-        document.getElementById('toggle-bookmarks').onclick = () => {
-            document.getElementById('bookmarks-panel').classList.toggle('hidden');
-        };
-        document.getElementById('btn-add-bookmark').onclick = () => this.addBookmark();
-        document.getElementById('btn-edit-bookmarks').onclick = () => this.toggleEditBookmarks();
-        document.getElementById('btn-publish').onclick = () => this.publishPost();
-        document.getElementById('menu-settings').onclick = (e) => { e.preventDefault(); this.openSettings(); };
-        document.getElementById('menu-logout').onclick = (e) => { e.preventDefault(); this.logout(); };
-        document.getElementById('btn-close-settings').onclick = () => document.getElementById('settings-modal').classList.add('hidden');
-        document.getElementById('settings-form').onsubmit = (e) => { e.preventDefault(); this.saveSettings(); };
-        document.getElementById('password-form').onsubmit = (e) => { e.preventDefault(); this.changePassword(); };
-        document.getElementById('post-images').onchange = (e) => this.previewImages(e.target.files);
-    },
-
-    async loadBookmarks() {
-        const data = await API.get('/api/bookmarks');
-        this.bookmarks = data.bookmarks || [];
-        this.renderBookmarks();
-    },
-
-    renderBookmarks() {
-        const container = document.getElementById('bookmarks-list');
-        container.innerHTML = '';
-        this.bookmarks.forEach((b, idx) => {
-            const el = document.createElement(this.editingBookmarks ? 'div' : 'a');
-            el.className = 'bookmark-item';
-            if (!this.editingBookmarks) {
-                el.href = b.url;
-                el.target = '_blank';
-            } else {
-                el.draggable = true;
-                el.ondragstart = () => el.classList.add('dragging');
-                el.ondragend = () => el.classList.remove('dragging');
-                el.ondragover = (e) => { e.preventDefault(); };
-                el.ondrop = (e) => { e.preventDefault(); this.swapBookmarks(idx); };
-            }
-            const icon = document.createElement('img');
-            icon.src = b.icon || `https://www.google.com/s2/favicons?domain=${encodeURIComponent(b.url)}&sz=32`;
-            icon.onerror = () => { icon.src = '/static/favicon.ico'; };
-            const title = document.createElement('span');
-            title.textContent = b.title;
-            el.append(icon, title);
-            if (this.editingBookmarks) {
-                const delBtn = document.createElement('button');
-                delBtn.textContent = '×';
-                delBtn.onclick = () => this.deleteBookmark(b.id);
-                el.append(delBtn);
-            }
-            container.appendChild(el);
-        });
-    },
-
-    swapBookmarks(toIdx) {
-        const fromEl = document.querySelector('.bookmark-item.dragging');
-        if (!fromEl) return;
-        const fromIdx = Array.from(fromEl.parentNode.children).indexOf(fromEl);
-        const [moved] = this.bookmarks.splice(fromIdx, 1);
-        this.bookmarks.splice(toIdx, 0, moved);
-        this.bookmarks.forEach((b, i) => b.sort_order = i);
-        this.renderBookmarks();
-        API.post('/api/bookmarks/reorder', { orders: this.bookmarks.map(b => ({ id: b.id, sort_order: b.sort_order })) });
-    },
-
-    toggleEditBookmarks() {
-        this.editingBookmarks = !this.editingBookmarks;
-        document.getElementById('btn-edit-bookmarks').textContent = this.editingBookmarks ? '完成' : '编辑排序';
-        this.renderBookmarks();
-    },
-
-    async addBookmark() {
-        const title = prompt('书签名称');
-        const url = prompt('网址');
-        if (!title || !url) return;
-        await API.post('/api/bookmarks', { title, url, category: '常用' });
-        this.loadBookmarks();
-    },
-
-    async deleteBookmark(id) {
-        if (!confirm('删除此书签？')) return;
-        await API.del(`/api/bookmarks/${id}`);
-        this.loadBookmarks();
-    },
-
-    async loadPosts() {
-        const data = await API.get('/api/posts');
-        this.posts = data.posts || [];
-        this.renderPosts();
-    },
-
-    renderPosts() {
-        const container = document.getElementById('posts-feed');
-        container.innerHTML = '';
-        this.posts.forEach(p => {
-            const el = document.createElement('div');
-            el.className = 'post';
-            const time = new Date(p.created_at).toLocaleString();
-            el.innerHTML = `
-                <div class="post-header">
-                    <img src="${this.user.avatar || ''}" alt="">
-                    <div>
-                        <div>${this.user.username}</div>
-                        <div class="post-meta">${time}</div>
-                    </div>
-                </div>
-                <div class="post-content">${this.escapeHtml(p.content).replace(/\n/g, '<br>')}</div>
-                <div class="post-images">${(p.images || []).map(img => `<img src="${img}" alt="">`).join('')}</div>
-                <div class="post-actions-bar"><button onclick="app.deletePost(${p.id})">删除</button></div>
-            `;
-            container.appendChild(el);
-        });
-    },
-
-    escapeHtml(text) {
-        const div = document.createElement('div');
-        div.textContent = text;
-        return div.innerHTML;
-    },
-
-    async publishPost() {
-        const content = document.getElementById('post-content').value;
-        const files = document.getElementById('post-images').files;
-        const images = [];
-        for (const file of files) {
-            const path = await this.uploadImage(file);
-            if (path) images.push(path);
+    async clearCache() {
+        if (!confirm('确定要清理未使用的图片和视频缓存吗？这不会影响已发布的内容和草稿。')) {
+            return;
         }
-        await API.post('/api/posts', { content, images });
-        document.getElementById('post-content').value = '';
-        document.getElementById('post-images').value = '';
-        document.getElementById('post-preview').innerHTML = '';
-        this.loadPosts();
+        const data = await API.post('/api/clear_cache');
+        if (data.success) {
+            const mb = (data.freed_bytes / (1024 * 1024)).toFixed(2);
+            alert(`已清理 ${data.deleted} 个未使用文件，释放 ${mb} MB`);
+        } else {
+            alert(data.error || data.message || '清理失败');
+        }
+    },
+
+    async backupUserData() {
+        const data = await API.post('/api/backup');
+        if (data.success) {
+            alert(`备份成功：${data.filename}`);
+        } else {
+            alert(data.error || data.message || '备份失败');
+        }
+    },
+
+    setupModalDismiss(modalOverlay, closeFn) {
+        if (!modalOverlay) return;
+        let modalMouseDownTarget = null;
+        modalOverlay.addEventListener('mousedown', (e) => { modalMouseDownTarget = e.target; });
+        modalOverlay.addEventListener('mouseup', (e) => {
+            if (modalMouseDownTarget === modalOverlay && e.target === modalOverlay) {
+                closeFn();
+            }
+            modalMouseDownTarget = null;
+        });
+    },
+
+    bindEditorToggle() {
+        const btn = document.getElementById('btn-toggle-editor');
+        if (!btn) return;
+        btn.onclick = () => {
+            const body = document.getElementById('post-editor-body');
+            if (!body) return;
+            const collapsed = body.classList.toggle('collapsed');
+            btn.textContent = collapsed ? '展开' : '收起';
+        };
+    },
+
+
+    bindMain() {
+        const menuAdmin = document.getElementById('menu-admin');
+        if (menuAdmin) menuAdmin.onclick = (e) => { e.preventDefault(); e.stopPropagation(); window.open('/admin/', '_blank'); };
+        document.getElementById('menu-settings').onclick = (e) => { e.preventDefault(); e.stopPropagation(); this.openSettings(); };
+        document.getElementById('menu-clear-cache').onclick = (e) => { e.preventDefault(); e.stopPropagation(); this.clearCache(); };
+        document.getElementById('menu-backup').onclick = (e) => { e.preventDefault(); e.stopPropagation(); this.backupUserData(); };
+        document.getElementById('menu-logout').onclick = (e) => { e.preventDefault(); e.stopPropagation(); this.logout(); };
+        const coverMenu = document.querySelector('.cover-menu');
+        if (coverMenu) coverMenu.onclick = (e) => e.stopPropagation();
+        document.getElementById('btn-close-settings').onclick = () => document.getElementById('settings-modal').classList.add('hidden');
+        this.setupModalDismiss(document.getElementById('settings-modal'), () => document.getElementById('settings-modal').classList.add('hidden'));
+        document.getElementById('settings-form').onsubmit = (e) => { e.preventDefault(); this.saveSettings(); };
+        document.getElementById('btn-change-password').onclick = () => this.changePassword();
+        document.getElementById('cover-image').onclick = (e) => {
+            if (e.target.closest('.cover-menu')) return;
+            this.toggleCover();
+        };
+        document.getElementById('cover-img').oncontextmenu = (e) => e.preventDefault();
+        window.onresize = () => this._updateCoverHeight();
+        document.getElementById('set-avatar').onchange = (e) => this.previewAvatar(e.target.files[0]);
+        document.getElementById('set-cover').onchange = (e) => this.previewCover(e.target.files[0]);
+        this.bindEditorToggle();
+    },
+
+
+
+
+    expandPostEditor() {
+        const body = document.getElementById('post-editor-body');
+        const btn = document.getElementById('btn-toggle-editor');
+        if (body) body.classList.remove('collapsed');
+        if (btn) btn.textContent = '收起';
+    },
+
+    collapsePostEditor() {
+        const body = document.getElementById('post-editor-body');
+        const btn = document.getElementById('btn-toggle-editor');
+        if (body) body.classList.add('collapsed');
+        if (btn) btn.textContent = '展开';
+    },
+
+    closeAllToolbarDropdowns() {
+        if (this.globalEditor) this.globalEditor.closeAllToolbarDropdowns();
+        if (this.inlineEditor) this.inlineEditor.closeAllToolbarDropdowns();
+    },
+
+    async initGlobalEditor() {
+        const section = document.getElementById('post-editor-section');
+        if (!section) return;
+        if (!this.globalEditor) {
+            this.globalEditor = new RichEditor(section, {
+                enableDraftBackup: true,
+                enableSourceMode: true,
+                onUploadImage: (file) => this.uploadImage(file),
+                onUploadFile: (file) => this.uploadFile(file),
+                onNormalizeImageUrl: (p) => this.normalizeImageUrl(p),
+                onAttachmentDownloadUrl: (p) => this.attachmentDownloadUrl(p),
+                onEscapeHtml: (text) => this.escapeHtml(text),
+                onShowToast: (msg) => this.showToast(msg),
+            });
+            await this.globalEditor.init();
+        }
+        window._datetimeManuallySet = { created: false, updated: false };
+        const createdAtInput = document.getElementById('post-created-at');
+        const updatedAtInput = document.getElementById('post-updated-at');
+        if (createdAtInput) {
+            createdAtInput.addEventListener('input', () => {
+                window._datetimeManuallySet.created = true;
+            });
+        }
+        if (updatedAtInput) {
+            updatedAtInput.addEventListener('input', () => {
+                window._datetimeManuallySet.updated = true;
+            });
+        }
+        this.expandPostEditor();
+    },
+
+    bindPostEditor() {
+        const btnPublish = document.getElementById('btn-publish');
+        if (btnPublish) btnPublish.onclick = () => this.postsManager.publishOrUpdatePost();
+    },
+
+
+
+
+
+    async uploadFile(file) {
+        const headers = {
+            'Content-Type': file.type || 'application/octet-stream',
+            'X-File-Name': encodeURIComponent(file.name),
+        };
+        const res = await fetch('/api/upload/file', {
+            method: 'POST',
+            body: file,
+            credentials: 'same-origin',
+            headers,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.success) {
+            throw new Error(data.error || data.message || `上传失败 (${res.status})`);
+        }
+        return { type: data.type, path: data.path, name: data.name, size: data.size };
     },
 
     async uploadImage(file) {
         const form = new FormData();
         form.append('file', file);
-        const res = await fetch('/api/upload/image', { method: 'POST', body: form, credentials: 'same-origin' });
-        const data = await res.json();
-        return data.success ? data.path : null;
-    },
-
-    previewImages(files) {
-        const container = document.getElementById('post-preview');
-        container.innerHTML = '';
-        Array.from(files).forEach(file => {
-            const img = document.createElement('img');
-            img.src = URL.createObjectURL(file);
-            container.appendChild(img);
+        const res = await fetch('/api/upload/image', {
+            method: 'POST',
+            body: form,
+            credentials: 'same-origin',
         });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.success) {
+            throw new Error(data.error || data.message || `上传失败 (${res.status})`);
+        }
+        return data.path;
     },
 
-    async deletePost(id) {
-        if (!confirm('删除这条动态？')) return;
-        await API.del(`/api/posts/${id}`);
-        this.loadPosts();
+    showToast(message, duration = 1500) {
+        let toast = document.getElementById('app-toast');
+        if (!toast) {
+            toast = document.createElement('div');
+            toast.id = 'app-toast';
+            toast.className = 'app-toast';
+            document.body.appendChild(toast);
+        }
+        if (toast._toastTimeout) {
+            clearTimeout(toast._toastTimeout);
+        }
+        toast.textContent = message;
+        toast.classList.add('show');
+        toast._toastTimeout = setTimeout(() => {
+            toast.classList.remove('show');
+        }, duration);
     },
+
 
     openSettings() {
+        this.closeAllToolbarDropdowns();
         document.getElementById('settings-modal').classList.remove('hidden');
         document.getElementById('set-uid').value = this.user.uid;
         document.getElementById('set-username').value = this.user.username;
         document.getElementById('set-bio').value = this.user.bio || '';
-        document.getElementById('set-avatar-preview').src = this.user.avatar || '';
+        document.getElementById('set-avatar').value = '';
+        document.getElementById('set-cover').value = '';
+        this.renderAvatar('set-avatar-preview', 'set-avatar-fallback', this.user.avatar, this.user.username);
+        const coverPreview = document.getElementById('cover-preview');
+        coverPreview.src = this.user.cover ? this.normalizeImageUrl(this.user.cover) : '';
+    },
+
+    previewAvatar(file) {
+        if (!file) return;
+        const img = document.getElementById('set-avatar-preview');
+        const fallback = document.getElementById('set-avatar-fallback');
+        img.src = URL.createObjectURL(file);
+        img.classList.remove('hidden');
+        fallback.classList.add('hidden');
+    },
+
+    renderCover(cover) {
+        const img = document.getElementById('cover-img');
+        const container = document.getElementById('cover-image');
+        if (cover) {
+            img.src = this.normalizeImageUrl(cover);
+            img.classList.remove('hidden');
+            img.onload = () => this._updateCoverHeight();
+        } else {
+            img.src = '';
+            img.classList.add('hidden');
+            container.style.height = '380px';
+        }
+    },
+
+    _updateCoverHeight() {
+        const img = document.getElementById('cover-img');
+        const container = document.getElementById('cover-image');
+        if (!img.naturalWidth) return;
+        const ratio = container.clientWidth / img.naturalWidth;
+        this.coverNaturalHeight = Math.round(img.naturalHeight * ratio);
+        const maxHeight = Math.min(window.innerWidth, container.clientWidth);
+        const target = Math.max(380, Math.min(this.coverNaturalHeight, maxHeight));
+        container.style.height = this.coverExpanded ? `${target}px` : '380px';
+    },
+
+    toggleCover() {
+        const container = document.getElementById('cover-image');
+        this.coverExpanded = !this.coverExpanded;
+        container.classList.toggle('cover-expanded', this.coverExpanded);
+        if (this.coverExpanded) {
+            const target = Math.max(380, Math.min(this.coverNaturalHeight || 380, window.innerWidth));
+            container.style.height = `${target}px`;
+        } else {
+            container.style.height = '380px';
+        }
+    },
+
+    previewCover(file) {
+        if (!file) return;
+        const img = document.getElementById('cover-preview');
+        img.src = URL.createObjectURL(file);
     },
 
     async saveSettings() {
@@ -275,11 +507,17 @@ const app = {
         if (newUid !== uid) payload.new_uid = newUid;
         const data = await API.put(`/api/users/${uid}`, payload);
         if (data.success) {
-            const file = document.getElementById('set-avatar').files[0];
-            if (file) {
+            const avatarFile = document.getElementById('set-avatar').files[0];
+            if (avatarFile) {
                 const form = new FormData();
-                form.append('file', file);
+                form.append('file', avatarFile);
                 await fetch('/api/upload/avatar', { method: 'POST', body: form, credentials: 'same-origin' });
+            }
+            const coverFile = document.getElementById('set-cover').files[0];
+            if (coverFile) {
+                const form = new FormData();
+                form.append('file', coverFile);
+                await fetch('/api/upload/cover', { method: 'POST', body: form, credentials: 'same-origin' });
             }
             await this.checkSession();
             document.getElementById('settings-modal').classList.add('hidden');
@@ -291,9 +529,23 @@ const app = {
     async changePassword() {
         const oldPassword = document.getElementById('set-old-password').value;
         const newPassword = document.getElementById('set-new-password').value;
+        const newPassword2 = document.getElementById('set-new-password2').value;
+        if (newPassword !== newPassword2) {
+            alert('两次输入的新密码不一致');
+            return;
+        }
+        if (newPassword.length < 6) {
+            alert('新密码至少 6 位');
+            return;
+        }
         const data = await API.put(`/api/users/${this.user.uid}/password`, { old_password: oldPassword, new_password: newPassword });
         alert(data.message || (data.success ? '修改成功' : '修改失败'));
-        if (data.success) this.logout();
+        if (data.success) {
+            document.getElementById('set-old-password').value = '';
+            document.getElementById('set-new-password').value = '';
+            document.getElementById('set-new-password2').value = '';
+            this.logout();
+        }
     }
 };
 

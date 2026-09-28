@@ -3,7 +3,8 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>个人主页</title>
+    <title>我的书页</title>
+    <link rel="icon" href="/static/favicon.ico">
     <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
@@ -31,42 +32,43 @@
                     <button type="submit">注册</button>
                     <p class="error" id="register-error"></p>
                 </form>
+                <div class="guest-login" id="guest-login-wrap" style="margin-top:14px; display:none;">
+                    <button type="button" id="guest-login-btn">以游客身份浏览资源</button>
+                </div>
             </div>
         </div>
 
         <!-- Main view -->
         <div id="main-view" class="hidden">
-            <nav class="top-nav">
-                <button id="toggle-bookmarks">书签 ▼</button>
-                <div class="user-menu">
-                    <img id="nav-avatar" src="" alt="avatar">
-                    <span id="nav-username"></span>
-                    <div class="dropdown">
-                        <a href="#" id="menu-settings">个人设置</a>
-                        <a href="#" id="menu-logout">退出登录</a>
+            <header class="moments-header">
+                <div class="cover-image" id="cover-image">
+                    <img id="cover-img" src="" alt="cover" class="hidden" draggable="false">
+                    <div class="cover-menu">
+                        <button id="menu-admin" class="hidden" title="管理">管理</button>
+                        <button id="menu-settings" title="个人设置">设置</button>
+                        <button id="menu-clear-cache" title="清理">清理</button>
+                        <button id="menu-backup" title="备份">备份</button>
+                        <button id="menu-logout" title="退出登录">退出</button>
                     </div>
                 </div>
-            </nav>
-
-            <div id="bookmarks-panel" class="bookmarks-panel hidden">
-                <div class="bookmarks-toolbar">
-                    <button id="btn-add-bookmark">+ 添加书签</button>
-                    <button id="btn-edit-bookmarks">编辑排序</button>
+                <div class="profile-bar">
+                    <div class="profile-info">
+                        <div class="profile-name" id="nav-username"></div>
+                        <div class="profile-bio" id="nav-bio"></div>
+                    </div>
+                    <div class="avatar-wrap avatar-large" id="nav-avatar-wrap">
+                        <img id="nav-avatar" src="" alt="" draggable="false">
+                        <div id="nav-avatar-fallback" class="avatar-fallback"></div>
+                    </div>
                 </div>
-                <div id="bookmarks-list" class="bookmarks-list"></div>
-            </div>
+            </header>
 
             <main class="main-content">
-                <section class="post-form card">
-                    <textarea id="post-content" placeholder="分享点什么..."></textarea>
-                    <div class="post-actions">
-                        <input type="file" id="post-images" multiple accept="image/*">
-                        <button id="btn-publish">发布</button>
-                    </div>
-                    <div id="post-preview" class="image-preview"></div>
-                </section>
-
-                <section id="posts-feed" class="posts-feed"></section>
+                <div id="search-component"></div>
+                <div id="bookmarks-component"></div>
+                <div id="resources-component"></div>
+                <div id="editor-component"></div>
+                <div id="posts-component"></div>
             </main>
         </div>
 
@@ -81,19 +83,26 @@
                     <input type="text" id="set-username">
                     <label>个人简介</label>
                     <textarea id="set-bio"></textarea>
-                    <label>头像</label>
-                    <input type="file" id="set-avatar" accept="image/*">
-                    <img id="set-avatar-preview" src="" alt="avatar preview" class="avatar-preview">
-                    <button type="submit">保存</button>
-                    <button type="button" id="btn-close-settings">取消</button>
-                </form>
-                <hr>
-                <form id="password-form">
                     <label>旧密码</label>
                     <input type="password" id="set-old-password">
                     <label>新密码</label>
-                    <input type="password" id="set-new-password">
-                    <button type="submit">修改密码</button>
+                    <input type="password" id="set-new-password" minlength="6">
+                    <label>确认新密码</label>
+                    <input type="password" id="set-new-password2" minlength="6">
+                    <button type="button" id="btn-change-password">修改密码</button>
+                    <label>头像</label>
+                    <input type="file" id="set-avatar" accept="image/*">
+                    <div class="avatar-wrap avatar-preview-wrap" id="set-avatar-wrap">
+                        <img id="set-avatar-preview" src="" alt="avatar preview" draggable="false">
+                        <div id="set-avatar-fallback" class="avatar-fallback"></div>
+                    </div>
+                    <label class="cover-label">个人主页背景</label>
+                    <input type="file" id="set-cover" accept="image/*">
+                    <img class="cover-preview" id="cover-preview" src="" alt="cover preview" draggable="false">
+                    <div class="form-actions">
+                        <button type="button" id="btn-close-settings">取消</button>
+                        <button type="submit">保存</button>
+                    </div>
                 </form>
             </div>
         </div>

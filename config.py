@@ -1,8 +1,11 @@
 """Configuration management with cross-platform data directory support."""
 import base64
+import json
 import os
+import shutil
 from configparser import ConfigParser
 from pathlib import Path
+from typing import Dict, Optional
 
 
 DEFAULT_CONFIG = {
@@ -16,16 +19,32 @@ DEFAULT_CONFIG = {
     "security": {
         "db_password_b64": "",
     },
+    "everything": {
+        "mount_points": '{"本地磁盘": "C:/"}',
+    },
+    "anonymous": {
+        "enabled": "false",
+        "label": "游客",
+        "mount_points": "{}",
+    },
+    "gui": {
+        "close_to_tray": "false",
+        "auto_hide_to_tray": "false",
+        "window_geometry": "",
+        "window_maximized": "false",
+    },
 }
 
 
 class Config:
-    def __init__(self, data_dir: Path | None = None):
+    def __init__(self, data_dir: Optional[Path] = None):
         self.data_dir = Path(data_dir) if data_dir else Path(__file__).parent / "data"
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.config_path = self.data_dir / "config.ini"
         self.images_dir = self.data_dir / "images"
         self.images_dir.mkdir(parents=True, exist_ok=True)
+        self.upload_dir = Path(__file__).parent / "upload"
+        self.upload_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.data_dir / "site.db"
         self.parser = ConfigParser()
         self.load()
@@ -35,6 +54,8 @@ class Config:
             self.parser.read(self.config_path, encoding="utf-8")
         else:
             self.parser.read_dict(DEFAULT_CONFIG)
+        if not self.parser.has_section("anonymous"):
+            self.parser.add_section("anonymous")
 
     def save(self):
         with open(self.config_path, "w", encoding="utf-8") as f:
@@ -61,7 +82,80 @@ class Config:
         else:
             self.set("security", "db_password_b64", "")
 
+    def get_mount_points(self) -> Dict[str, str]:
+        raw = self.get("everything", "mount_points", "")
+        if raw:
+            try:
+                return json.loads(raw)
+            except Exception:
+                pass
+        return json.loads(DEFAULT_CONFIG["everything"]["mount_points"])
 
-def get_data_dir_from_env() -> Path | None:
+    def save_mount_points(self, mount_points: Dict[str, str]):
+        self.set("everything", "mount_points", json.dumps(mount_points, ensure_ascii=False))
+        self.save()
+
+    # --- anonymous access ---
+
+    def get_anonymous_enabled(self) -> bool:
+        return self.get("anonymous", "enabled", "false").lower() in ("1", "true", "yes", "on")
+
+    def set_anonymous_enabled(self, value: bool):
+        self.set("anonymous", "enabled", "true" if value else "false")
+        self.save()
+
+    def get_anonymous_label(self) -> str:
+        return self.get("anonymous", "label", "游客") or "游客"
+
+    def set_anonymous_label(self, value: str):
+        self.set("anonymous", "label", value or "游客")
+        self.save()
+
+    def get_anonymous_mount_points(self) -> Dict[str, str]:
+        raw = self.get("anonymous", "mount_points", "{}")
+        if raw:
+            try:
+                return json.loads(raw)
+            except Exception:
+                pass
+        return {}
+
+    def set_anonymous_mount_points(self, mount_points: Dict[str, str]):
+        self.set("anonymous", "mount_points", json.dumps(mount_points, ensure_ascii=False))
+        self.save()
+
+    def change_data_dir(self, new_dir: Path, migrate: bool = False):
+        """Switch data directory and optionally migrate existing files."""
+        new_dir = Path(new_dir).resolve()
+        new_dir.mkdir(parents=True, exist_ok=True)
+
+        old_dir = self.data_dir.resolve()
+        if new_dir != old_dir and migrate:
+            old_config = old_dir / "config.ini"
+            old_db = old_dir / "site.db"
+            old_images = old_dir / "images"
+            if old_config.exists():
+                shutil.copy2(old_config, new_dir / "config.ini")
+            if old_db.exists():
+                shutil.copy2(old_db, new_dir / "site.db")
+            if old_images.exists():
+                target_images = new_dir / "images"
+                target_images.mkdir(parents=True, exist_ok=True)
+                for item in old_images.iterdir():
+                    if item.is_dir():
+                        shutil.copytree(item, target_images / item.name, dirs_exist_ok=True)
+                    else:
+                        shutil.copy2(item, target_images / item.name)
+
+        self.data_dir = new_dir
+        self.config_path = new_dir / "config.ini"
+        self.images_dir = new_dir / "images"
+        self.images_dir.mkdir(parents=True, exist_ok=True)
+        self.db_path = new_dir / "site.db"
+        self.load()
+        self.save()
+
+
+def get_data_dir_from_env() -> Optional[Path]:
     env = os.environ.get("PHS_DATA_DIR")
     return Path(env) if env else None

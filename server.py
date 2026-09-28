@@ -1,30 +1,267 @@
 """HTTP server and API request handlers."""
 import cgi
+import datetime
+import hashlib
+import html
 import json
 import mimetypes
+import os
+import re
+import shutil
 import socket
 import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Dict, List, Optional, Set, Tuple
 
 from auth import (
     _parse_cookies,
     clear_auth_cookies,
     get_current_user,
     login,
+    login_guest,
     logout,
     register,
+    require_admin,
     set_auth_cookies,
 )
 from config import Config
 from crypto import derive_key, hash_password
-from db import Database
+from db import Database, GUEST_UID
+from everything_handler import (
+    format_size,
+    get_douyin_videos,
+    get_file_info,
+    get_images_in_directory,
+    is_path_safe,
+    list_directory,
+    parse_mhtml_file,
+    search_files,
+)
 from utils import json_dumps, now_ms, sanitize_uid
 
 
+# Make sure the standard SVG MIME type ("image/svg+xml", per RFC 6831) is
+# returned for `.svg` files. Without this registration, Python's mimetypes
+# returns the non-standard "image/svg", and browsers refuse to render such
+# images via `<img>` / favicon APIs (CORB / Opaque Response Blocking),
+# causing manually-uploaded SVG bookmark icons to display as a blank square.
+mimetypes.add_type("image/svg+xml", ".svg")
+mimetypes.add_type("image/svg+xml", ".svgz")
+
+
 STATIC_DIR = Path(__file__).parent / "static"
-MAX_IMAGE_SIZE = 10 * 1024 * 1024
-ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp"}
+
+# Upload limits
+MAX_IMAGE_SIZE = 100 * 1024 * 1024          # 100 MB
+MAX_VIDEO_SIZE = 5 * 1024 * 1024 * 1024     # 5 GB
+MAX_AVATAR_SIZE = 10 * 1024 * 1024          # 10 MB (profile images)
+
+ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp", "image/bmp", "image/x-icon", "image/svg+xml", "image/avif"}
+ALLOWED_VIDEO_TYPES = {"video/mp4", "video/webm", "video/ogg", "video/quicktime", "video/x-matroska"}
+ALLOWED_FILE_TYPES = {"text/plain", "application/pdf"}
+
+FILE_TYPE_EXTENSIONS = {
+    "image/jpeg": "jpg",
+    "image/png": "png",
+    "image/gif": "gif",
+    "image/webp": "webp",
+    "image/bmp": "bmp",
+    "image/x-icon": "ico",
+    "image/svg+xml": "svg",
+    "image/avif": "avif",
+    "video/mp4": "mp4",
+    "video/webm": "webm",
+    "video/ogg": "ogv",
+    "video/quicktime": "mov",
+    "video/x-matroska": "mkv",
+    "text/plain": "txt",
+    "application/pdf": "pdf",
+}
+
+_ALLOWED_HTML_TAGS = {
+    "p", "br", "b", "strong", "i", "em", "u", "s",
+    "h1", "h2", "h3", "ul", "ol", "li", "blockquote",
+    "pre", "code", "hr", "div", "span", "img", "a",
+    "video", "source",
+}
+
+_ALLOWED_HTML_ATTRS = {
+    "div": {"class", "style"},
+    "p": {"class", "style"},
+    "span": {"class", "style"},
+    "img": {"src", "alt", "class", "width", "height", "style"},
+    "a": {"href", "class", "style"},
+    "video": {"src", "class", "controls", "preload", "width", "height", "style"},
+    "source": {"src", "type", "class", "style"},
+}
+
+
+def _is_safe_url(value: str) -> bool:
+    v = value.strip().lower()
+    return v.startswith(("http://", "https://", "/", "#", "mailto:")) or v == ""
+
+
+def _content_disposition_header(filename: str, as_attachment: bool = True) -> str:
+    """Build a Content-Disposition header value supporting non-ASCII filenames.
+
+    Uses RFC 5987 / RFC 6266 filename* when the name cannot be encoded as
+    latin-1, so browsers receive a valid header without triggering duplicate
+    Content-Length errors from header-encoding exceptions.
+    """
+    disp = "attachment" if as_attachment else "inline"
+    try:
+        filename.encode("latin-1")
+        return f'{disp}; filename="{filename}"'
+    except UnicodeEncodeError:
+        encoded = urllib.parse.quote(filename, safe="")
+        return f"{disp}; filename*=UTF-8''{encoded}"
+
+
+def _normalize_image_path(path: str) -> str:
+    """Return a relative path under images_dir for comparison."""
+    if not path:
+        return ""
+    p = path.strip().lstrip("/")
+    if p.startswith("data/images/"):
+        p = p[len("data/images/"):]
+    return p.lstrip("/")
+
+
+def _collect_referenced_files(db: Database, uid: str) -> set:
+    """Collect all file paths under images_dir that are still referenced."""
+    referenced: Set[str] = set()
+
+    user_row = db.get_user_by_uid(uid)
+    if user_row:
+        if user_row.get("avatar"):
+            referenced.add(_normalize_image_path(user_row["avatar"]))
+        if user_row.get("cover"):
+            referenced.add(_normalize_image_path(user_row["cover"]))
+
+    bookmark_urls: Set[str] = set()
+    for bookmark in db.get_bookmarks(uid):
+        if bookmark.get("icon"):
+            referenced.add(_normalize_image_path(bookmark["icon"]))
+        if bookmark.get("url"):
+            bookmark_urls.add(bookmark["url"])
+
+    # 保护通过 /api/favicon 缓存的书签图标，避免被 cleanup_unused_files 误删
+    if bookmark_urls:
+        try:
+            favicon_dir = config.images_dir / uid / "favicons"
+            if favicon_dir.exists():
+                for f in favicon_dir.iterdir():
+                    if not f.is_file():
+                        continue
+                    name = f.name
+                    dot = name.rfind(".")
+                    key = name[:dot] if dot > 0 else name
+                    for url in bookmark_urls:
+                        if hashlib.sha256(url.encode("utf-8")).hexdigest()[:16] == key:
+                            referenced.add(_normalize_image_path(str(f.relative_to(config.images_dir))))
+                            break
+        except Exception:
+            pass
+
+    posts = db.get_posts(uid, limit=100000, offset=0)
+    for post in posts:
+        for img in post.get("images", []):
+            if img:
+                referenced.add(_normalize_image_path(img))
+        for att in post.get("attachments", []):
+            if isinstance(att, dict) and att.get("path"):
+                referenced.add(_normalize_image_path(att["path"]))
+            elif isinstance(att, str) and att:
+                referenced.add(_normalize_image_path(att))
+        content = post.get("content", "")
+        for src in re.findall(r'<(?:img|video|source)\s+[^>]*src=["\']([^"\']+)["\']', content, re.IGNORECASE):
+            referenced.add(_normalize_image_path(src))
+        for href in re.findall(r'<a\s+[^>]*href=["\']([^"\']+)["\']', content, re.IGNORECASE):
+            referenced.add(_normalize_image_path(href))
+
+    return referenced
+
+
+def cleanup_unused_files(config: Config, db: Database, uid: str, deleted_post: Optional[dict] = None) -> Tuple[int, int]:
+    """Delete files under images_dir/{uid} that are no longer referenced.
+
+    deleted_post is ignored for reference collection; the deleted post's files
+    are naturally unreferenced after the DB record is removed.
+    """
+    images_dir = config.images_dir.resolve()
+    user_dir = (images_dir / uid).resolve()
+    if not str(user_dir).startswith(str(images_dir)):
+        return 0, 0
+    referenced = _collect_referenced_files(db, uid)
+
+    deleted = 0
+    freed = 0
+    for path in user_dir.rglob("*"):
+        if not path.is_file():
+            continue
+        try:
+            resolved = path.resolve()
+            if not str(resolved).startswith(str(user_dir)):
+                continue
+        except Exception:
+            continue
+        rel = path.relative_to(images_dir).as_posix()
+        if rel in referenced:
+            continue
+        if rel in ("config.ini", "site.db"):
+            continue
+        try:
+            size = path.stat().st_size
+            path.unlink()
+            deleted += 1
+            freed += size
+        except Exception:
+            pass
+    return deleted, freed
+
+
+class _HtmlSanitizer(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self._result: List[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag not in _ALLOWED_HTML_TAGS:
+            return
+        allowed = _ALLOWED_HTML_ATTRS.get(tag, set())
+        parts = [f"<{tag}"]
+        for name, value in attrs:
+            if name not in allowed:
+                continue
+            if value is None:
+                parts.append(f" {name}")
+            else:
+                if tag in ("img", "a") and name in ("src", "href") and not _is_safe_url(value):
+                    continue
+                parts.append(f' {name}="{html.escape(value, quote=True)}"')
+        parts.append(">")
+        self._result.append("".join(parts))
+
+    def handle_endtag(self, tag):
+        if tag not in _ALLOWED_HTML_TAGS:
+            return
+        self._result.append(f"</{tag}>")
+
+    def handle_data(self, data):
+        self._result.append(html.escape(data, quote=True))
+
+    def get_clean_html(self) -> str:
+        return "".join(self._result)
+
+
+def _sanitize_html(value: str) -> str:
+    parser = _HtmlSanitizer()
+    parser.feed(value)
+    return parser.get_clean_html()
 
 
 def make_db(config: Config) -> Database:
@@ -39,6 +276,9 @@ class AppContext:
     def __init__(self, config: Config):
         self.config = config
         self.db = make_db(config)
+        self.favicon_dir = config.data_dir / "favicons"
+        self.favicon_dir.mkdir(parents=True, exist_ok=True)
+        self.started_at = datetime.datetime.now()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -48,7 +288,7 @@ class Handler(BaseHTTPRequestHandler):
         # Quiet logs; can be redirected later
         pass
 
-    def _send_json(self, status: int, data: dict, extra_headers: list | None = None):
+    def _send_json(self, status: int, data: dict, extra_headers: Optional[List] = None):
         body = json_dumps(data).encode("utf-8")
         headers = [("Content-Type", "application/json; charset=utf-8"), ("Content-Length", str(len(body)))]
         if extra_headers:
@@ -60,6 +300,11 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _send_error(self, status: int, message: str):
+        # Clear any partially-built headers before sending the error response;
+        # otherwise duplicate Content-Length headers can appear when an earlier
+        # handler failed mid-header-writing.
+        if hasattr(self, "_headers_buffer"):
+            self._headers_buffer.clear()
         self._send_json(status, {"success": False, "error": message})
 
     def _read_json(self) -> dict:
@@ -69,10 +314,13 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(length).decode("utf-8")
         return json.loads(body)
 
-    def _current_user(self) -> dict | None:
-        return get_current_user(self.app.db, self.headers.get("Cookie"))
+    def _current_user(self) -> Optional[dict]:
+        user = get_current_user(self.app.db, self.headers.get("Cookie"))
+        if user and user.get("uid") == GUEST_UID:
+            user["is_guest"] = True
+        return user
 
-    def _require_user(self) -> dict | None:
+    def _require_user(self) -> Optional[dict]:
         user = self._current_user()
         if user and "_new_sid" in user:
             # Renew session cookie
@@ -83,9 +331,19 @@ class Handler(BaseHTTPRequestHandler):
     def _extra_headers(self) -> list:
         return getattr(self, "_extra_cookies", [])
 
+    def _file_etag(self, st) -> str:
+        return f'"{st.st_mtime}-{st.st_size}"'
+
+    def _send_304(self, etag: str, last_modified: str):
+        self.send_response(304)
+        self.send_header("Cache-Control", "public, must-revalidate, max-age=0")
+        self.send_header("ETag", etag)
+        self.send_header("Last-Modified", last_modified)
+        self.end_headers()
+
     def _static_file(self, rel_path: str):
         target = STATIC_DIR / rel_path.lstrip("/")
-        if not target.resolve().startswith(STATIC_DIR.resolve()):
+        if not str(target.resolve()).startswith(str(STATIC_DIR.resolve())):
             self.send_error(403)
             return
         if not target.exists() or target.is_dir():
@@ -93,10 +351,26 @@ class Handler(BaseHTTPRequestHandler):
             return
         mime, _ = mimetypes.guess_type(str(target))
         mime = mime or "application/octet-stream"
+        try:
+            st = target.stat()
+        except OSError:
+            self.send_error(404)
+            return
+
+        etag = self._file_etag(st)
+        last_modified = self.date_time_string(st.st_mtime)
+        if_none_match = self.headers.get("If-None-Match")
+        if if_none_match and if_none_match == etag:
+            self._send_304(etag, last_modified)
+            return
+
         data = target.read_bytes()
         self.send_response(200)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "public, must-revalidate, max-age=0")
+        self.send_header("ETag", etag)
+        self.send_header("Last-Modified", last_modified)
         self.end_headers()
         self.wfile.write(data)
 
@@ -106,14 +380,15 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(401)
             return
         target = self.app.config.images_dir / rel_path.lstrip("/")
-        if not target.resolve().startswith(self.app.config.images_dir.resolve()):
+        if not str(target.resolve()).startswith(str(self.app.config.images_dir.resolve())):
             self.send_error(403)
             return
-        # Only allow access to images under the current user's directory
-        user_dir = self.app.config.images_dir / user["uid"]
-        if not target.resolve().startswith(user_dir.resolve()):
-            self.send_error(403)
-            return
+        # Admins can view any user's images; regular users only their own.
+        if not user.get("is_admin"):
+            user_dir = self.app.config.images_dir / user["uid"]
+            if not str(target.resolve()).startswith(str(user_dir.resolve())):
+                self.send_error(403)
+                return
         if not target.exists() or target.is_dir():
             self.send_error(404)
             return
@@ -140,10 +415,30 @@ class Handler(BaseHTTPRequestHandler):
                 self.api_me()
             elif path == "/api/bookmarks":
                 self.api_get_bookmarks()
+            elif path == "/api/bookmark_folders":
+                self.api_get_bookmark_folders()
+            elif path == "/api/search_engines":
+                self.api_get_search_engines()
+            elif path == "/api/post_columns":
+                self.api_get_post_columns()
             elif path == "/api/posts":
                 self.api_get_posts(parsed.query)
+            elif path.startswith("/api/posts/"):
+                self.api_get_post(path[len("/api/posts/"):])
+            elif path == "/api/download":
+                self.api_download(parsed.query)
+            elif path == "/api/favicon":
+                self.api_favicon(parsed.query)
+            elif path == "/api/anonymous_status":
+                self.api_anonymous_status()
+            elif path.startswith("/browse/"):
+                self.handle_browse(path, parsed.query)
             elif path.startswith("/api/users/"):
                 self.api_get_user(path[len("/api/users/"):])
+            elif path.startswith("/everything/"):
+                self.handle_everything(path, parsed.query)
+            elif path.startswith("/admin/"):
+                self.handle_admin(path, parsed.query)
             else:
                 self.send_error(404)
         except Exception as e:
@@ -153,6 +448,14 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         try:
+            if path == "/api/anonymous_login":
+                self.api_anonymous_login()
+                return
+            # 游客会话只能浏览，禁止任何写操作
+            _u = self._current_user()
+            if _u and _u.get("is_guest"):
+                self._send_error(403, "游客无权执行该操作")
+                return
             if path == "/api/register":
                 self.api_register()
             elif path == "/api/login":
@@ -163,12 +466,54 @@ class Handler(BaseHTTPRequestHandler):
                 self.api_create_bookmark()
             elif path == "/api/bookmarks/reorder":
                 self.api_reorder_bookmarks()
+            elif path == "/api/bookmark_items/reorder":
+                self.api_reorder_bookmark_items()
+            elif path == "/api/bookmarks/import":
+                self.api_import_bookmarks()
+            elif path == "/api/bookmarks/import_html":
+                self.api_import_bookmarks_html()
+            elif path == "/api/bookmark_folders":
+                self.api_create_bookmark_folder()
+            elif path == "/api/bookmark_folders/reorder":
+                self.api_reorder_bookmark_folders()
+            elif path == "/api/search_engines":
+                self.api_create_search_engine()
+            elif path == "/api/post_columns":
+                self.api_create_post_column()
+            elif path == "/api/post_columns/reorder":
+                self.api_reorder_post_columns()
             elif path == "/api/posts":
                 self.api_create_post()
             elif path == "/api/upload/avatar":
                 self.api_upload_avatar()
+            elif path == "/api/upload/cover":
+                self.api_upload_cover()
             elif path == "/api/upload/image":
                 self.api_upload_image()
+            elif path == "/api/upload/file":
+                self.api_upload_file()
+            elif path == "/api/clear_cache":
+                self.api_clear_cache()
+            elif path == "/api/backup":
+                self.api_backup_user_data()
+            elif path == "/everything/api/upload":
+                self.api_everything_upload()
+            elif path.startswith("/admin/api/users/"):
+                rest = path[len("/admin/api/users/"):]
+                if "/" in rest:
+                    uid, action = rest.split("/", 1)
+                    if action == "mounts":
+                        self.api_admin_user_mounts(uid)
+                    elif action == "bookmarks":
+                        self.api_admin_user_bookmarks(uid)
+                    elif action == "posts":
+                        self.api_admin_user_posts(uid)
+                    else:
+                        self.send_error(404)
+                else:
+                    self.send_error(404)
+            elif path == "/admin/api/backup":
+                self.api_admin_backup_db()
             else:
                 self.send_error(404)
         except Exception as e:
@@ -178,9 +523,34 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         try:
+            _u = self._current_user()
+            if _u and _u.get("is_guest"):
+                self._send_error(403, "游客无权执行该操作")
+                return
             if path.startswith("/api/bookmarks/"):
                 bid = path[len("/api/bookmarks/"):]
                 self.api_update_bookmark(bid)
+            elif path.startswith("/api/bookmark_folders/"):
+                fid = path[len("/api/bookmark_folders/"):]
+                self.api_update_bookmark_folder(fid)
+            elif path.startswith("/api/search_engines/"):
+                sid = path[len("/api/search_engines/"):]
+                self.api_update_search_engine(sid)
+            elif path.startswith("/api/post_columns/"):
+                cid = path[len("/api/post_columns/"):]
+                self.api_update_post_column(cid)
+            elif path.startswith("/api/posts/"):
+                rest = path[len("/api/posts/"):]
+                if "/" in rest:
+                    pid, action = rest.split("/", 1)
+                    if action == "order":
+                        self.api_update_post_order(pid)
+                    elif action == "pin":
+                        self.api_update_post_pin(pid)
+                    else:
+                        self.send_error(404)
+                else:
+                    self.api_update_post(rest)
             elif path.startswith("/api/users/"):
                 rest = path[len("/api/users/"):]
                 if "/" in rest:
@@ -191,6 +561,16 @@ class Handler(BaseHTTPRequestHandler):
                         self.send_error(404)
                 else:
                     self.api_update_user(rest)
+            elif path.startswith("/admin/api/users/"):
+                rest = path[len("/admin/api/users/"):]
+                if "/" in rest:
+                    uid, action = rest.split("/", 1)
+                    if action == "mounts":
+                        self.api_admin_user_mounts(uid)
+                    else:
+                        self.send_error(404)
+                else:
+                    self.send_error(404)
             else:
                 self.send_error(404)
         except Exception as e:
@@ -200,12 +580,41 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         try:
+            _u = self._current_user()
+            if _u and _u.get("is_guest"):
+                self._send_error(403, "游客无权执行该操作")
+                return
             if path.startswith("/api/bookmarks/"):
                 bid = path[len("/api/bookmarks/"):]
                 self.api_delete_bookmark(bid)
+            elif path.startswith("/api/bookmark_folders/"):
+                fid = path[len("/api/bookmark_folders/"):]
+                self.api_delete_bookmark_folder(fid)
+            elif path.startswith("/api/search_engines/"):
+                sid = path[len("/api/search_engines/"):]
+                self.api_delete_search_engine(sid)
+            elif path.startswith("/api/post_columns/"):
+                cid = path[len("/api/post_columns/"):]
+                self.api_delete_post_column(cid)
             elif path.startswith("/api/posts/"):
                 pid = path[len("/api/posts/"):]
                 self.api_delete_post(pid)
+            elif path.startswith("/admin/api/users/"):
+                rest = path[len("/admin/api/users/"):]
+                if "/" in rest:
+                    uid, action = rest.split("/", 1)
+                    if "/" in action:
+                        resource, rid = action.split("/", 1)
+                        if resource == "bookmarks":
+                            self.api_admin_delete_user_bookmark(uid, rid)
+                        elif resource == "posts":
+                            self.api_admin_delete_user_post(uid, rid)
+                        else:
+                            self.send_error(404)
+                    else:
+                        self.send_error(404)
+                else:
+                    self.api_admin_delete_user(rest)
             else:
                 self.send_error(404)
         except Exception as e:
@@ -242,15 +651,79 @@ class Handler(BaseHTTPRequestHandler):
         if not user:
             self._send_json(401, {"success": False, "error": "未登录"})
             return
+        is_admin = bool(user.get("is_admin"))
+        is_guest = bool(user.get("is_guest"))
+        if is_admin:
+            mount_points = self.app.config.get_mount_points()
+        elif is_guest:
+            mount_points = self.app.config.get_anonymous_mount_points()
+        else:
+            user_mounts = self.app.db.get_user_mount_points(user["uid"])
+            global_pool = self.app.config.get_mount_points()
+            mount_points = {
+                name: path for name, path in user_mounts.items()
+                if name in global_pool and global_pool[name] == path
+            }
         self._send_json(200, {
             "success": True,
             "user": {
                 "uid": user["uid"],
                 "username": user["username"],
                 "avatar": user["avatar"],
+                "cover": user["cover"],
                 "bio": user["bio"],
+                "is_admin": is_admin,
+                "is_guest": is_guest,
+                "mount_points": mount_points,
             },
         }, self._extra_headers() or None)
+
+    def api_anonymous_login(self):
+        if not self.app.config.get_anonymous_enabled():
+            self._send_error(403, "匿名访问未开启")
+            return
+        sid = login_guest(self.app.db)
+        headers = []
+        set_auth_cookies(headers, sid)
+        self._send_json(200, {
+            "success": True,
+            "message": "已以游客身份进入",
+            "label": self.app.config.get_anonymous_label(),
+        }, headers)
+
+    def api_anonymous_status(self):
+        self._send_json(200, {
+            "success": True,
+            "enabled": self.app.config.get_anonymous_enabled(),
+            "label": self.app.config.get_anonymous_label(),
+        })
+
+    def handle_browse(self, path: str, query: str):
+        """游客资源浏览主页：复用 everything 静态资源，仅对游客（及已登录用户）开放。"""
+        user = self._require_user()
+        if not user:
+            self.send_error(401, "未登录")
+            return
+        rel = path[len("/browse/"):]
+        if not rel or rel.endswith("/"):
+            rel = "guest.html"
+        base = (STATIC_DIR / "everything").resolve()
+        target = (base / rel).resolve()
+        if not str(target).startswith(str(base)):
+            self.send_error(403)
+            return
+        if not target.exists() or target.is_dir():
+            self.send_error(404)
+            return
+        mime, _ = mimetypes.guess_type(str(target))
+        mime = mime or "application/octet-stream"
+        data = target.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.end_headers()
+        self.wfile.write(data)
 
     def api_get_user(self, uid: str):
         user = self.app.db.get_user_by_uid(uid)
@@ -263,9 +736,222 @@ class Handler(BaseHTTPRequestHandler):
                 "uid": user["uid"],
                 "username": user["username"],
                 "avatar": user["avatar"],
+                "cover": user["cover"],
                 "bio": user["bio"],
             },
         })
+
+    def api_download(self, query: str):
+        user = self._require_user()
+        if not user:
+            self.send_error(401, "未登录")
+            return
+        params = urllib.parse.parse_qs(query)
+        rel_path = params.get("path", [""])[0]
+        if not rel_path:
+            self.send_error(400, "缺少 path")
+            return
+        data_dir = self.app.config.data_dir.resolve()
+        target = (data_dir / rel_path.lstrip("/")).resolve()
+        if not str(target).startswith(str(data_dir)):
+            self.send_error(403, "禁止访问")
+            return
+        if not target.exists():
+            self.send_error(404, "文件不存在")
+            return
+        if not target.is_file():
+            self.send_error(403, "禁止访问")
+            return
+        mime, _ = mimetypes.guess_type(str(target))
+        mime = mime or "application/octet-stream"
+        data = target.read_bytes()
+        filename = target.name
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Disposition", _content_disposition_header(filename))
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _send_file(self, file_path: Path, content_type: Optional[str] = None, cache_seconds: int = 0):
+        if not file_path.exists():
+            self.send_error(404)
+            return
+        data = file_path.read_bytes()
+        if content_type is None:
+            content_type = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        if cache_seconds > 0:
+            self.send_header("Cache-Control", f"public, max-age={cache_seconds}")
+        else:
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _download_url(self, url: str, timeout: int = 8, max_size: int = 1024 * 1024) -> Optional[bytes]:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.status != 200:
+                    return None
+                data = resp.read(max_size + 1)
+                if len(data) > max_size:
+                    return None
+                return data
+        except Exception:
+            return None
+
+    def _is_valid_image(self, data: bytes) -> bool:
+        if not data:
+            return False
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return True
+        if data.startswith(b"\xff\xd8\xff"):
+            return True
+        if data.startswith(b"GIF87a") or data.startswith(b"GIF89a"):
+            return True
+        if data.startswith(b"RIFF") and len(data) >= 12 and data[8:12] == b"WEBP":
+            return True
+        if data.startswith(b"\x00\x00\x01\x00") or data.startswith(b"\x00\x00\x02\x00"):
+            return True
+        text = data.lstrip()[:256].lower()
+        if text.startswith(b"<?xml") or text.startswith(b"<svg") or text.startswith(b"<!doctype svg"):
+            return True
+        return False
+
+    def _image_mime_from_bytes(self, data: bytes) -> Optional[str]:
+        if not data:
+            return None
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        if data.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg"
+        if data.startswith(b"GIF87a") or data.startswith(b"GIF89a"):
+            return "image/gif"
+        if data.startswith(b"RIFF") and len(data) >= 12 and data[8:12] == b"WEBP":
+            return "image/webp"
+        if data.startswith(b"\x00\x00\x01\x00") or data.startswith(b"\x00\x00\x02\x00"):
+            return "image/x-icon"
+        text = data.lstrip()[:256].lower()
+        if text.startswith(b"<?xml") or text.startswith(b"<svg") or text.startswith(b"<!doctype svg"):
+            return "image/svg+xml"
+        return None
+
+    def _resolve_favicon_urls(self, url: str) -> List[str]:
+        parsed = urllib.parse.urlparse(url)
+        if not parsed.scheme or not parsed.netloc:
+            return []
+        base = f"{parsed.scheme}://{parsed.netloc}"
+        candidates = [f"{base}/favicon.ico"]
+
+        html = self._download_url(url)
+        if html:
+            try:
+                text = html.decode("utf-8", errors="ignore")
+            except Exception:
+                text = ""
+            matches = re.findall(
+                r'<link[^>]*(?:rel=["\'](?:icon|shortcut icon|apple-touch-icon)["\'][^>]*href=["\']([^"\'>\s]+)|href=["\']([^"\'>\s]+)["\'][^>]*rel=["\'](?:icon|shortcut icon|apple-touch-icon)["\'])[^>]*>',
+                text,
+                re.IGNORECASE,
+            )
+            for m in matches:
+                href = m[0] or m[1]
+                candidates.append(urllib.parse.urljoin(url, href))
+        return candidates
+
+    def _google_favicon_url(self, url: str) -> Optional[str]:
+        parsed = urllib.parse.urlparse(url)
+        if not parsed.netloc:
+            return None
+        return f"https://www.google.com/s2/favicons?domain={parsed.netloc}&sz=64"
+
+    def _cache_favicon(self, url: str, user: dict) -> Optional[Path]:
+        # Per-user favicon cache under data/images/{uid}/favicons/
+        user_favicon_dir = self.app.config.images_dir / user["uid"] / "favicons"
+        user_favicon_dir.mkdir(parents=True, exist_ok=True)
+        cache_key = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
+
+        for favicon_url in self._resolve_favicon_urls(url):
+            data = self._download_url(favicon_url, max_size=512 * 1024)
+            if data and self._is_valid_image(data):
+                mime = self._image_mime_from_bytes(data)
+                ext = FILE_TYPE_EXTENSIONS.get(mime, "ico")
+                cache_path = user_favicon_dir / f"{cache_key}.{ext}"
+                cache_path.write_bytes(data)
+                return cache_path
+
+        # Fallback to Google's favicon service
+        google_url = self._google_favicon_url(url)
+        if google_url:
+            data = self._download_url(google_url, max_size=512 * 1024)
+            if data and self._is_valid_image(data):
+                mime = self._image_mime_from_bytes(data) or "image/png"
+                ext = FILE_TYPE_EXTENSIONS.get(mime, "png")
+                cache_path = user_favicon_dir / f"{cache_key}.{ext}"
+                cache_path.write_bytes(data)
+                return cache_path
+        return None
+
+    def api_favicon(self, query: str):
+        params = urllib.parse.parse_qs(query)
+        url = params.get("url", [""])[0].strip()
+        if not url:
+            self.send_error(400)
+            return
+
+        user = self._require_user()
+        if not user:
+            self.send_error(401, "未登录")
+            return
+
+        cache_key = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
+        user_favicon_dir = self.app.config.images_dir / user["uid"] / "favicons"
+
+        # Priority 1: user's own favicon cache
+        cached = list(user_favicon_dir.glob(f"{cache_key}.*"))
+        if cached:
+            data = cached[0].read_bytes()
+            if self._is_valid_image(data):
+                mime = self._image_mime_from_bytes(data)
+                self._send_file(cached[0], content_type=mime, cache_seconds=0)
+                return
+            # Invalid/stale cache, delete and re-fetch
+            try:
+                cached[0].unlink()
+            except Exception:
+                pass
+
+        # Priority 2: legacy global cache (copy to user folder, then serve from user folder)
+        cached = list(self.app.favicon_dir.glob(f"{cache_key}.*"))
+        if cached:
+            data = cached[0].read_bytes()
+            if self._is_valid_image(data):
+                mime = self._image_mime_from_bytes(data)
+                ext = FILE_TYPE_EXTENSIONS.get(mime, cached[0].suffix.lstrip(".") or "ico")
+                user_favicon_dir.mkdir(parents=True, exist_ok=True)
+                user_cache_path = user_favicon_dir / f"{cache_key}.{ext}"
+                try:
+                    user_cache_path.write_bytes(data)
+                except Exception:
+                    user_cache_path = cached[0]
+                self._send_file(user_cache_path, content_type=mime, cache_seconds=0)
+                return
+            try:
+                cached[0].unlink()
+            except Exception:
+                pass
+
+        # Priority 3: fetch and cache to the user's folder
+        cache_path = self._cache_favicon(url, user)
+        if cache_path:
+            mime = self._image_mime_from_bytes(cache_path.read_bytes())
+            self._send_file(cache_path, content_type=mime, cache_seconds=0)
+        else:
+            self.send_error(404)
 
     def api_update_user(self, uid: str):
         user = self._require_user()
@@ -312,7 +998,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send_error(401, "未登录")
             return
         bookmarks = self.app.db.get_bookmarks(user["uid"])
-        self._send_json(200, {"success": True, "bookmarks": bookmarks}, self._extra_headers() or None)
+        folders = self.app.db.get_folders(user["uid"])
+        self._send_json(200, {"success": True, "bookmarks": bookmarks, "folders": folders}, self._extra_headers() or None)
 
     def api_create_bookmark(self):
         user = self._require_user()
@@ -320,12 +1007,46 @@ class Handler(BaseHTTPRequestHandler):
             self._send_error(401, "未登录")
             return
         data = self._read_json()
+
+        url = self._normalize_url(data.get("url", ""))
+        if not url:
+            self._send_error(400, "网址不能为空")
+            return
+
+        folder_id = data.get("folder_id")
+        if folder_id is None or folder_id == "":
+            folder_id = self.app.db.get_or_create_main_folder(user["uid"])["id"]
+        else:
+            try:
+                folder_id = int(folder_id)
+            except (ValueError, TypeError):
+                folder_id = self.app.db.get_or_create_main_folder(user["uid"])["id"]
+
+        title = (data.get("title") or "").strip()
+        if not title:
+            try:
+                html = self._download_url(url, timeout=5, max_size=1024 * 1024)
+                title = self._extract_title(html, urllib.parse.urlparse(url).netloc or url)
+            except Exception:
+                title = urllib.parse.urlparse(url).netloc or url
+
+        # 自动索取并绑定本地 favicon，避免“自动索取的图标没有引用缓存”而被清理误删
+        icon = data.get("icon", "")
+        if not icon or icon.startswith(("http://", "https://", "/api/favicon")):
+            try:
+                cache_path = self._cache_favicon(url, user)
+                if cache_path:
+                    rel = cache_path.relative_to(self.app.config.images_dir)
+                    icon = f"/data/images/{rel.as_posix()}"
+            except Exception:
+                pass
+
         bid = self.app.db.create_bookmark(
             user["uid"],
-            data.get("title", ""),
-            data.get("url", ""),
-            data.get("icon", ""),
-            data.get("category", "常用"),
+            title,
+            url,
+            icon,
+            folder_id,
             data.get("sort_order", 0),
         )
         self._send_json(200, {"success": True, "id": bid}, self._extra_headers() or None)
@@ -354,8 +1075,36 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self._send_error(400, "ID 无效")
             return
+        # 删除前取回该书签的图标；删除后若无其他书签引用则回收 favicon 缓存，避免孤儿图标堆积
+        icon = None
+        for b in self.app.db.get_bookmarks(user["uid"]):
+            if b.get("id") == bid_int:
+                icon = b.get("icon")
+                break
         ok = self.app.db.delete_bookmark(user["uid"], bid_int)
+        if ok and icon:
+            self._maybe_remove_favicon(user, icon)
         self._send_json(200 if ok else 400, {"success": ok}, self._extra_headers() or None)
+
+    def _maybe_remove_favicon(self, user: dict, icon):
+        # 仅当图标位于用户 favicons 目录、且无其他书签仍引用该路径时才删除，防止误删共享图标
+        if not icon or not icon.startswith("/data/images/"):
+            return
+        try:
+            rel = icon[len("/data/images/"):].lstrip("/")
+            target = (self.app.config.images_dir / rel).resolve()
+            favicon_dir = (self.app.config.images_dir / user["uid"] / "favicons").resolve()
+            if not str(target).startswith(str(favicon_dir)):
+                return
+            for b in self.app.db.get_bookmarks(user["uid"]):
+                if b.get("icon") == icon:
+                    return
+            try:
+                target.unlink()
+            except Exception:
+                pass
+        except Exception:
+            pass
 
     def api_reorder_bookmarks(self):
         user = self._require_user()
@@ -367,16 +1116,545 @@ class Handler(BaseHTTPRequestHandler):
         ok = self.app.db.reorder_bookmarks(user["uid"], orders)
         self._send_json(200 if ok else 400, {"success": ok}, self._extra_headers() or None)
 
+    def api_reorder_bookmark_items(self):
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        data = self._read_json()
+        items = []
+        for item in data.get("items", []):
+            items.append({
+                "id": int(item["id"]),
+                "type": str(item["type"]),
+                "parent_id": int(item["parent_id"]) if item.get("parent_id") is not None else None,
+                "sort_order": int(item["sort_order"]),
+            })
+        ok = self.app.db.reorder_bookmark_items(user["uid"], items)
+        self._send_json(200 if ok else 400, {"success": ok}, self._extra_headers() or None)
+
+    def api_import_bookmarks(self):
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        data = self._read_json()
+        urls = data.get("urls", [])
+        if not isinstance(urls, list):
+            self._send_error(400, "urls 必须是数组")
+            return
+
+        folder_id = None
+        if "folder_id" in data and data["folder_id"] is not None:
+            try:
+                folder_id = int(data["folder_id"])
+            except (ValueError, TypeError):
+                self._send_error(400, "folder_id 无效")
+                return
+            user_folders = self.app.db.get_folders(user["uid"])
+            if not any(f["id"] == folder_id for f in user_folders):
+                self._send_error(400, "文件夹不存在")
+                return
+
+        seen = set()
+        unique_urls = []
+        for raw in urls:
+            if not isinstance(raw, str):
+                continue
+            url = raw.strip()
+            if not url:
+                continue
+            if url in seen:
+                continue
+            seen.add(url)
+            unique_urls.append(url)
+
+        if not unique_urls:
+            self._send_json(200, {"success": True, "created": []}, self._extra_headers() or None)
+            return
+
+        if folder_id is None:
+            main = self.app.db.get_main_folder(user["uid"])
+            folder_id = main["id"] if main else None
+
+        created = []
+        failed = []
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            future_to_url = {
+                executor.submit(self._import_one_bookmark, raw_url, user, folder_id): raw_url
+                for raw_url in unique_urls
+            }
+            for future in as_completed(future_to_url):
+                raw_url = future_to_url[future]
+                try:
+                    item = future.result()
+                    if item:
+                        created.append(item)
+                    else:
+                        failed.append({"url": raw_url, "reason": "无法获取页面或图标"})
+                except Exception as e:
+                    failed.append({"url": raw_url, "reason": str(e)})
+
+        self._send_json(200, {"success": True, "created": created, "failed": failed}, self._extra_headers() or None)
+
+    def api_import_bookmarks_html(self):
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        data = self._read_json()
+        html = data.get("html", "")
+        if not isinstance(html, str):
+            self._send_error(400, "html 必须是字符串")
+            return
+
+        main = self.app.db.get_main_folder(user["uid"])
+        folder_id = main["id"] if main else None
+
+        class _BookmarkHtmlParser(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.links: List[Tuple[str, str]] = []
+                self._href: Optional[str] = None
+                self._text: List[str] = []
+
+            def handle_starttag(self, tag, attrs):
+                if tag.lower() == "a":
+                    attrs_dict = dict(attrs)
+                    href = attrs_dict.get("href", "").strip()
+                    if href:
+                        self._href = href
+                        self._text = []
+
+            def handle_endtag(self, tag):
+                if tag.lower() == "a" and self._href is not None:
+                    title = "".join(self._text).strip()
+                    self.links.append((self._href, title))
+                    self._href = None
+                    self._text = []
+
+            def handle_data(self, data):
+                if self._href is not None:
+                    self._text.append(data)
+
+        parser = _BookmarkHtmlParser()
+        try:
+            parser.feed(html)
+        except Exception as e:
+            self._send_error(400, f"HTML 解析失败: {e}")
+            return
+
+        if not parser.links:
+            self._send_json(200, {"success": True, "created": [], "failed": []}, self._extra_headers() or None)
+            return
+
+        seen = set()
+        created = []
+        failed = []
+        for href, title in parser.links:
+            url = self._normalize_url(href)
+            if not url:
+                failed.append({"url": href, "reason": "URL 无效"})
+                continue
+            if url in seen:
+                continue
+            seen.add(url)
+            item = self._import_one_bookmark(url, user, folder_id)
+            if item:
+                # _import_one_bookmark may have fetched its own title; override if HTML provided one.
+                if title:
+                    self.app.db.update_bookmark(user["uid"], item["id"], {"title": title})
+                    item["title"] = title
+                created.append(item)
+            else:
+                failed.append({"url": url, "reason": "无法获取页面或图标"})
+
+        self._send_json(200, {"success": True, "created": created, "failed": failed}, self._extra_headers() or None)
+
+    def _normalize_url(self, url: str) -> Optional[str]:
+        url = url.strip()
+        if not url:
+            return None
+        if " " in url or "\t" in url:
+            return None
+        if not re.match(r"^[a-zA-Z][-a-zA-Z0-9+.]*://", url):
+            url = "https://" + url
+        parsed = urllib.parse.urlparse(url)
+        if not parsed.scheme or not parsed.netloc:
+            return None
+        return url
+
+    def _extract_title(self, html_bytes: Optional[bytes], fallback: str) -> str:
+        if not html_bytes:
+            return fallback
+
+        # Detect charset declared in HTML meta tag.
+        head = html_bytes[:4096]
+        meta_match = re.search(
+            rb"<meta[^>]*charset=[\"']?([^\"'>\s]+)", head, re.IGNORECASE
+        )
+        encodings = []
+        if meta_match:
+            declared = meta_match.group(1).decode("ascii", errors="ignore").strip().lower()
+            if declared:
+                encodings.append(declared)
+        encodings.extend(["utf-8", "gbk", "gb2312", "gb18030"])
+
+        text = None
+        for enc in encodings:
+            try:
+                text = html_bytes.decode(enc, errors="strict")
+                break
+            except (UnicodeDecodeError, LookupError):
+                continue
+        if text is None:
+            text = html_bytes.decode("utf-8", errors="ignore")
+
+        match = re.search(r"<title[^>]*>(.*?)</title>", text, re.IGNORECASE | re.DOTALL)
+        if match:
+            title = re.sub(r"\s+", " ", match.group(1)).strip()
+            if title:
+                return title
+        return fallback
+
+    def _import_one_bookmark(self, raw_url: str, user: dict, folder_id: Optional[int]) -> Optional[dict]:
+        url = self._normalize_url(raw_url)
+        if not url:
+            return None
+
+        parsed = urllib.parse.urlparse(url)
+        fallback_title = parsed.netloc or url
+
+        html = self._download_url(url, timeout=5, max_size=1024 * 1024)
+        title = self._extract_title(html, fallback_title)
+
+        cache_path = self._cache_favicon(url, user)
+        icon = ""
+        if cache_path:
+            try:
+                rel = cache_path.relative_to(self.app.config.images_dir)
+                icon = f"/data/images/{rel.as_posix()}"
+            except Exception:
+                icon = ""
+
+        bid = self.app.db.create_bookmark(
+            user["uid"],
+            title,
+            url,
+            icon,
+            folder_id,
+            0,
+        )
+        return {"id": bid, "title": title, "url": url, "icon": icon}
+
+    def api_get_bookmark_folders(self):
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        folders = self.app.db.get_folders(user["uid"])
+        self._send_json(200, {"success": True, "folders": folders}, self._extra_headers() or None)
+
+    def api_create_bookmark_folder(self):
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        data = self._read_json()
+        parent_id = data.get("parent_id")
+        if parent_id is None:
+            main = self.app.db.get_main_folder(user["uid"])
+            if main:
+                parent_id = main["id"]
+        fid = self.app.db.create_folder(
+            user["uid"],
+            data.get("name", "新建文件夹"),
+            parent_id,
+            1 if data.get("expanded", True) else 0,
+            data.get("sort_order", 0),
+        )
+        self._send_json(200, {"success": True, "id": fid}, self._extra_headers() or None)
+
+    def api_update_bookmark_folder(self, fid: str):
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        try:
+            fid_int = int(fid)
+        except ValueError:
+            self._send_error(400, "ID 无效")
+            return
+        data = self._read_json()
+        if "expanded" in data:
+            data["expanded"] = 1 if data["expanded"] else 0
+        ok = self.app.db.update_folder(user["uid"], fid_int, data)
+        self._send_json(200 if ok else 400, {"success": ok}, self._extra_headers() or None)
+
+    def api_delete_bookmark_folder(self, fid: str):
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        try:
+            fid_int = int(fid)
+        except ValueError:
+            self._send_error(400, "ID 无效")
+            return
+        ok = self.app.db.delete_folder(user["uid"], fid_int)
+        self._send_json(200 if ok else 400, {"success": ok}, self._extra_headers() or None)
+
+    def api_get_search_engines(self):
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        self.app.db.ensure_default_search_engines(user["uid"])
+        engines = self.app.db.get_search_engines(user["uid"])
+        self._send_json(200, {"success": True, "engines": engines}, self._extra_headers() or None)
+
+    def api_create_search_engine(self):
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        data = self._read_json()
+        name = (data.get("name") or "").strip()
+        url_template = (data.get("url_template") or "").strip()
+        if not name:
+            self._send_error(400, "名称不能为空")
+            return
+        if not url_template:
+            self._send_error(400, "搜索 URL 不能为空")
+            return
+        if "%s" not in url_template:
+            self._send_error(400, "搜索 URL 必须包含 %s")
+            return
+        has_any = self.app.db.get_search_engines(user["uid"])
+        is_default = data.get("is_default", not has_any)
+        sid = self.app.db.create_search_engine(
+            user["uid"],
+            name,
+            (data.get("keyword") or "").strip(),
+            url_template,
+            data.get("sort_order", 0),
+            is_default,
+        )
+        self._send_json(200, {"success": True, "id": sid}, self._extra_headers() or None)
+
+    def api_update_search_engine(self, sid: str):
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        try:
+            sid_int = int(sid)
+        except ValueError:
+            self._send_error(400, "ID 无效")
+            return
+        data = self._read_json()
+        update = {}
+        if "name" in data:
+            name = str(data["name"]).strip()
+            if not name:
+                self._send_error(400, "名称不能为空")
+                return
+            update["name"] = name
+        if "keyword" in data:
+            update["keyword"] = str(data["keyword"]).strip()
+        if "url_template" in data:
+            url_template = str(data["url_template"]).strip()
+            if not url_template:
+                self._send_error(400, "搜索 URL 不能为空")
+                return
+            if "%s" not in url_template:
+                self._send_error(400, "搜索 URL 必须包含 %s")
+                return
+            update["url_template"] = url_template
+        if "sort_order" in data:
+            update["sort_order"] = int(data["sort_order"])
+        if "is_default" in data:
+            update["is_default"] = 1 if data["is_default"] else 0
+        if not update:
+            self._send_error(400, "没有要更新的内容")
+            return
+        ok = self.app.db.update_search_engine(user["uid"], sid_int, update)
+        self._send_json(200 if ok else 400, {"success": ok}, self._extra_headers() or None)
+
+    def api_delete_search_engine(self, sid: str):
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        try:
+            sid_int = int(sid)
+        except ValueError:
+            self._send_error(400, "ID 无效")
+            return
+        ok = self.app.db.delete_search_engine(user["uid"], sid_int)
+        self._send_json(200 if ok else 400, {"success": ok}, self._extra_headers() or None)
+
+    def api_reorder_bookmark_folders(self):
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        data = self._read_json()
+        orders = [(int(item["id"]), int(item["sort_order"])) for item in data.get("orders", [])]
+        ok = self.app.db.reorder_folders(user["uid"], orders)
+        self._send_json(200 if ok else 400, {"success": ok}, self._extra_headers() or None)
+
+    def _get_post_owner(self, pid: int) -> Optional[str]:
+        c = self.app.db._conn().cursor()
+        row = c.execute("SELECT uid FROM posts WHERE id = ?", (pid,)).fetchone()
+        return row["uid"] if row else None
+
+    def _find_post_column(self, uid: str, cid: int) -> Optional[dict]:
+        for col in self.app.db.get_post_columns(uid):
+            if col["id"] == cid:
+                return col
+        return None
+
+    def _parse_post_column_id(self, data: dict, uid: str) -> Optional[int]:
+        raw = data.get("column_id")
+        if raw is None:
+            return None
+        try:
+            cid = int(raw)
+        except (ValueError, TypeError):
+            return None
+        if self._find_post_column(uid, cid) is None:
+            return None
+        return cid
+
     def api_get_posts(self, query: str):
         user = self._require_user()
         if not user:
             self._send_error(401, "未登录")
             return
         params = urllib.parse.parse_qs(query)
-        limit = int(params.get("limit", ["50"])[0])
-        offset = int(params.get("offset", ["0"])[0])
-        posts = self.app.db.get_posts(user["uid"], limit=limit, offset=offset)
-        self._send_json(200, {"success": True, "posts": posts}, self._extra_headers() or None)
+        column_id_raw = params.get("column_id", [""])[0]
+        column_id = None
+        if column_id_raw:
+            try:
+                column_id = int(column_id_raw)
+                if self._find_post_column(user["uid"], column_id) is None:
+                    self._send_error(400, "专栏不存在")
+                    return
+            except ValueError:
+                self._send_error(400, "column_id 无效")
+                return
+        try:
+            page = max(1, int(params.get("page", ["1"])[0]))
+            per_page = max(1, min(100, int(params.get("per_page", ["10"])[0])))
+        except ValueError:
+            self._send_error(400, "分页参数无效")
+            return
+        offset = (page - 1) * per_page
+        posts = self.app.db.get_posts(user["uid"], column_id=column_id, limit=per_page, offset=offset)
+        total = self.app.db.count_posts(user["uid"], column_id=column_id)
+        has_more = offset + len(posts) < total
+        columns = self.app.db.get_post_columns(user["uid"])
+        self._send_json(
+            200,
+            {"success": True, "posts": posts, "columns": columns, "has_more": has_more, "total": total},
+            self._extra_headers() or None,
+        )
+
+    def api_get_post_columns(self):
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        columns = self.app.db.get_post_columns(user["uid"])
+        self._send_json(200, {"success": True, "columns": columns}, self._extra_headers() or None)
+
+    def api_create_post_column(self):
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        data = self._read_json()
+        name = data.get("name", "").strip()
+        if not name:
+            self._send_error(400, "专栏名称不能为空")
+            return
+        cid = self.app.db.create_post_column(user["uid"], name, 0, 0)
+        self._send_json(200, {"success": True, "id": cid}, self._extra_headers() or None)
+
+    def api_reorder_post_columns(self):
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        data = self._read_json()
+        column_ids = data.get("column_ids", [])
+        if not isinstance(column_ids, list):
+            self._send_error(400, "column_ids 必须是数组")
+            return
+        try:
+            column_ids = [int(cid) for cid in column_ids]
+        except (ValueError, TypeError):
+            self._send_error(400, "column_ids 元素必须是整数")
+            return
+        ok = self.app.db.reorder_post_columns(user["uid"], column_ids)
+        self._send_json(200 if ok else 400, {"success": ok}, self._extra_headers() or None)
+
+    def api_update_post_column(self, cid: str):
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        try:
+            cid_int = int(cid)
+        except ValueError:
+            self._send_error(400, "ID 无效")
+            return
+        if self._find_post_column(user["uid"], cid_int) is None:
+            self._send_error(404, "专栏不存在")
+            return
+        data = self._read_json()
+        name = data.get("name")
+        sort_order = data.get("sort_order")
+        if name is None and sort_order is None:
+            self._send_error(400, "缺少 name 或 sort_order")
+            return
+        try:
+            sort_order_int = int(sort_order) if sort_order is not None else None
+        except (ValueError, TypeError):
+            self._send_error(400, "sort_order 无效")
+            return
+        ok = self.app.db.update_post_column(
+            cid_int,
+            name.strip() if name is not None else None,
+            sort_order_int,
+        )
+        self._send_json(200 if ok else 400, {"success": ok}, self._extra_headers() or None)
+
+    def api_delete_post_column(self, cid: str):
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        try:
+            cid_int = int(cid)
+        except ValueError:
+            self._send_error(400, "ID 无效")
+            return
+        column = self._find_post_column(user["uid"], cid_int)
+        if column is None:
+            self._send_error(404, "专栏不存在")
+            return
+        if column.get("is_default"):
+            self._send_error(400, "不能删除默认专栏")
+            return
+        default = self.app.db.get_default_post_column(user["uid"])
+        if default is None:
+            self._send_error(500, "默认专栏不存在")
+            return
+        self.app.db.move_posts_to_column(user["uid"], cid_int, default["id"])
+        ok = self.app.db.delete_post_column(cid_int, default["id"])
+        self._send_json(200 if ok else 400, {"success": ok}, self._extra_headers() or None)
 
     def api_create_post(self):
         user = self._require_user()
@@ -384,8 +1662,132 @@ class Handler(BaseHTTPRequestHandler):
             self._send_error(401, "未登录")
             return
         data = self._read_json()
-        pid = self.app.db.create_post(user["uid"], data.get("content", ""), data.get("images", []))
+        column_id = self._parse_post_column_id(data, user["uid"])
+        if data.get("column_id") is not None and column_id is None:
+            self._send_error(400, "专栏不存在")
+            return
+        content = _sanitize_html(data.get("content", ""))
+        created_at = data.get("created_at")
+        updated_at = data.get("updated_at")
+        pid = self.app.db.create_post(
+            user["uid"],
+            content,
+            data.get("images", []),
+            data.get("attachments", []),
+            column_id,
+            created_at,
+            updated_at,
+        )
         self._send_json(200, {"success": True, "id": pid}, self._extra_headers() or None)
+
+    def api_update_post(self, pid: str):
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        try:
+            pid_int = int(pid)
+        except ValueError:
+            self._send_error(400, "ID 无效")
+            return
+        owner = self._get_post_owner(pid_int)
+        if owner is None:
+            self._send_error(404, "文章不存在")
+            return
+        if owner != user["uid"]:
+            self._send_error(403, "无权限")
+            return
+        data = self._read_json()
+        column_id = self._parse_post_column_id(data, user["uid"])
+        if data.get("column_id") is not None and column_id is None:
+            self._send_error(400, "专栏不存在")
+            return
+        content = _sanitize_html(data.get("content", ""))
+        created_at = data.get("created_at")
+        updated_at = data.get("updated_at")
+        ok = self.app.db.update_post(
+            user["uid"],
+            pid_int,
+            content,
+            data.get("images", []),
+            data.get("attachments", []),
+            column_id,
+            created_at,
+            updated_at,
+        )
+        self._send_json(200 if ok else 400, {"success": ok}, self._extra_headers() or None)
+
+    def api_get_post(self, pid: str):
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        try:
+            pid_int = int(pid)
+        except ValueError:
+            self._send_error(400, "ID 无效")
+            return
+        post = self.app.db.get_post(user["uid"], pid_int)
+        if post is None:
+            self._send_error(404, "文章不存在")
+            return
+        self._send_json(200, {"success": True, "post": post}, self._extra_headers() or None)
+
+    def api_update_post_order(self, pid: str):
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        try:
+            pid_int = int(pid)
+        except ValueError:
+            self._send_error(400, "ID 无效")
+            return
+        owner = self._get_post_owner(pid_int)
+        if owner is None:
+            self._send_error(404, "文章不存在")
+            return
+        if owner != user["uid"]:
+            self._send_error(403, "无权限")
+            return
+        data = self._read_json()
+        target_id = data.get("target_id")
+        position = data.get("position")
+        if target_id is None or position not in ("before", "after"):
+            self._send_error(400, "缺少 target_id 或 position")
+            return
+        try:
+            target_id_int = int(target_id)
+        except (ValueError, TypeError):
+            self._send_error(400, "target_id 无效")
+            return
+        ok = self.app.db.reorder_post_relative(pid_int, target_id_int, position)
+        self._send_json(200 if ok else 400, {"success": ok}, self._extra_headers() or None)
+
+    def api_update_post_pin(self, pid: str):
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        try:
+            pid_int = int(pid)
+        except ValueError:
+            self._send_error(400, "ID 无效")
+            return
+        owner = self._get_post_owner(pid_int)
+        if owner is None:
+            self._send_error(404, "文章不存在")
+            return
+        if owner != user["uid"]:
+            self._send_error(403, "无权限")
+            return
+        data = self._read_json()
+        pin_status = data.get("pin_status", "none")
+        if pin_status not in {"none", "top", "bottom"}:
+            self._send_error(400, "pin_status 无效")
+            return
+        ok = self.app.db.update_post_pin_status(pid_int, pin_status)
+        self._send_json(200 if ok else 400, {"success": ok}, self._extra_headers() or None)
 
     def api_delete_post(self, pid: str):
         user = self._require_user()
@@ -397,10 +1799,18 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self._send_error(400, "ID 无效")
             return
+        deleted_post = self.app.db.get_post(user["uid"], pid_int)
         ok = self.app.db.delete_post(user["uid"], pid_int)
-        self._send_json(200 if ok else 400, {"success": ok}, self._extra_headers() or None)
+        cleanup_info = None
+        if ok and deleted_post:
+            try:
+                deleted, freed = cleanup_unused_files(self.app.config, self.app.db, user["uid"], deleted_post)
+                cleanup_info = {"deleted": deleted, "freed_bytes": freed}
+            except Exception:
+                pass
+        self._send_json(200 if ok else 400, {"success": ok, "cleanup": cleanup_info}, self._extra_headers() or None)
 
-    def _read_uploaded_image(self):
+    def _read_uploaded_image(self, max_size: int = MAX_IMAGE_SIZE):
         content_type = self.headers.get("Content-Type", "")
         if not content_type.startswith("multipart/form-data"):
             self._send_error(400, "需要 multipart/form-data")
@@ -415,10 +1825,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send_error(400, "不支持的图片格式")
             return None, None
         data = field.file.read()
-        if len(data) > MAX_IMAGE_SIZE:
-            self._send_error(400, "图片超过 10MB")
+        if len(data) > max_size:
+            self._send_error(400, "图片超过限制")
             return None, None
-        ext = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp"}.get(mime, "bin")
+        ext = FILE_TYPE_EXTENSIONS.get(mime, "bin")
         return data, ext
 
     def _save_user_image(self, user: dict, data: bytes, ext: str, prefix: str) -> str:
@@ -435,12 +1845,26 @@ class Handler(BaseHTTPRequestHandler):
         if not user:
             self._send_error(401, "未登录")
             return
-        data, ext = self._read_uploaded_image()
+        data, ext = self._read_uploaded_image(MAX_AVATAR_SIZE)
         if data is None:
             return
         rel_path = self._save_user_image(user, data, ext, "avatar")
-        self.app.db.update_user(user["uid"], {"avatar": rel_path})
-        self._send_json(200, {"success": True, "path": f"/data/images/{rel_path}"}, self._extra_headers() or None)
+        avatar_url = f"/data/images/{rel_path}"
+        self.app.db.update_user(user["uid"], {"avatar": avatar_url})
+        self._send_json(200, {"success": True, "path": avatar_url}, self._extra_headers() or None)
+
+    def api_upload_cover(self):
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        data, ext = self._read_uploaded_image(MAX_AVATAR_SIZE)
+        if data is None:
+            return
+        rel_path = self._save_user_image(user, data, ext, "cover")
+        cover_url = f"/data/images/{rel_path}"
+        self.app.db.update_user(user["uid"], {"cover": cover_url})
+        self._send_json(200, {"success": True, "path": cover_url}, self._extra_headers() or None)
 
     def api_upload_image(self):
         user = self._require_user()
@@ -453,6 +1877,694 @@ class Handler(BaseHTTPRequestHandler):
         rel_path = self._save_user_image(user, data, ext, "img")
         self._send_json(200, {"success": True, "path": f"/data/images/{rel_path}"}, self._extra_headers() or None)
 
+    def api_upload_file(self):
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+
+        mime = self.headers.get("Content-Type", "application/octet-stream").split(";")[0].strip()
+        filename = urllib.parse.unquote(self.headers.get("X-File-Name", "file"))
+
+        if mime in ALLOWED_IMAGE_TYPES:
+            category = "image"
+            max_size = MAX_IMAGE_SIZE
+        elif mime in ALLOWED_VIDEO_TYPES:
+            category = "video"
+            max_size = MAX_VIDEO_SIZE
+        elif mime in ALLOWED_FILE_TYPES:
+            category = "file"
+            max_size = None
+        else:
+            self._send_error(400, "不支持的文件格式")
+            return
+
+        try:
+            total_length = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            self._send_error(400, "Content-Length 无效")
+            return
+        if total_length <= 0:
+            self._send_error(400, "缺少 Content-Length")
+            return
+        if max_size and total_length > max_size:
+            self._send_error(400, f"{category}超过限制")
+            return
+
+        ext = FILE_TYPE_EXTENSIONS.get(mime, "bin")
+        safe_name = f"{category}_{now_ms()}.{ext}"
+        user_dir = self.app.config.images_dir / user["uid"]
+        user_dir.mkdir(parents=True, exist_ok=True)
+        dest = user_dir / safe_name
+
+        try:
+            remaining = total_length
+            with open(dest, "wb") as f:
+                while remaining > 0:
+                    chunk_size = min(remaining, 65536)
+                    chunk = self.rfile.read(chunk_size)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    remaining -= len(chunk)
+            if remaining > 0:
+                dest.unlink(missing_ok=True)
+                self._send_error(400, "上传数据不完整")
+                return
+        except Exception as e:
+            dest.unlink(missing_ok=True)
+            self._send_error(500, f"保存文件失败: {e}")
+            return
+
+        path = f"/data/images/{user['uid']}/{safe_name}"
+        self._send_json(
+            200,
+            {
+                "success": True,
+                "type": category,
+                "path": path,
+                "name": filename,
+                "size": total_length,
+            },
+            self._extra_headers() or None,
+        )
+
+    def api_clear_cache(self):
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+
+        images_dir = self.app.config.images_dir.resolve()
+        # 复用统一的引用收集（含书签 favicon 按 URL 哈希的保护），避免手动清缓存误删正在使用的图标
+        referenced = _collect_referenced_files(self.app.db, user["uid"])
+
+        deleted = 0
+        freed = 0
+        for path in images_dir.rglob("*"):
+            if not path.is_file():
+                continue
+            try:
+                resolved = path.resolve()
+                if not str(resolved).startswith(str(images_dir)):
+                    continue
+            except Exception:
+                continue
+            rel = path.relative_to(images_dir).as_posix()
+            if rel in referenced:
+                continue
+            if rel in ("config.ini", "site.db"):
+                continue
+            try:
+                size = path.stat().st_size
+                path.unlink()
+                deleted += 1
+                freed += size
+            except Exception:
+                pass
+
+        self._send_json(200, {"success": True, "deleted": deleted, "freed_bytes": freed}, self._extra_headers() or None)
+
+    def api_backup_user_data(self):
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        try:
+            result = self.app.db.backup_user_data(self.app.config, user["uid"])
+            self._send_json(200, {"success": True, "filename": result["filename"], "path": result["path"]}, self._extra_headers() or None)
+        except ValueError as e:
+            self._send_error(400, str(e))
+        except Exception as e:
+            self._send_error(500, f"备份失败: {e}")
+
+    # --- EverythingServer integration ---
+
+    def _get_mount_points_for_user(self, user: dict) -> Dict[str, str]:
+        if user.get("is_admin"):
+            return self.app.config.get_mount_points()
+        if user.get("is_guest"):
+            return self.app.config.get_anonymous_mount_points()
+        return self.app.db.get_user_mount_points(user["uid"])
+
+
+    def _send_file_stream(self, file_path: Path, content_type: Optional[str] = None, as_attachment: bool = False, filename: Optional[str] = None):
+        if not file_path.exists() or not file_path.is_file():
+            self.send_error(404)
+            return
+        if content_type is None:
+            content_type = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
+        stat = file_path.stat()
+        total_size = stat.st_size
+        range_header = self.headers.get("Range", "")
+        start = 0
+        end = total_size - 1 if total_size > 0 else 0
+        status = 200
+
+        if range_header.startswith("bytes=") and total_size > 0:
+            try:
+                range_spec = range_header[len("bytes="):].split(",")[0].strip()
+                if "-" in range_spec:
+                    start_str, end_str = range_spec.split("-", 1)
+                    if start_str == "":
+                        # suffix range: last N bytes
+                        suffix = int(end_str) if end_str else 0
+                        start = max(0, total_size - suffix)
+                        end = total_size - 1
+                    else:
+                        start = int(start_str)
+                        end = int(end_str) if end_str else total_size - 1
+                    if start < 0 or start >= total_size or start > end:
+                        self.send_error(416, "Range Not Satisfiable")
+                        return
+                    end = min(end, total_size - 1)
+                    status = 206
+            except Exception:
+                # Ignore malformed range header and fall back to full content.
+                pass
+
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(end - start + 1))
+            self.send_header("Accept-Ranges", "bytes")
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total_size}")
+            if as_attachment:
+                self.send_header("Content-Disposition", _content_disposition_header(filename or file_path.name))
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.end_headers()
+        except Exception as e:
+            # If header writing fails (e.g. encoding issue) do not leave a half-
+            # built response; send a clean error instead of duplicating headers.
+            self._send_error(500, f"准备响应失败: {e}")
+            return
+        try:
+            with open(file_path, "rb") as f:
+                if start:
+                    f.seek(start)
+                remaining = end - start + 1
+                while remaining > 0:
+                    chunk = f.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+    def _serve_static_subdir(self, rel_path: str):
+        target = STATIC_DIR / rel_path
+        if not str(target.resolve()).startswith(str(STATIC_DIR.resolve())):
+            self.send_error(403)
+            return
+        if not target.exists() or target.is_dir():
+            self.send_error(404)
+            return
+        mime, _ = mimetypes.guess_type(str(target))
+        mime = mime or "application/octet-stream"
+        try:
+            st = target.stat()
+        except OSError:
+            self.send_error(404)
+            return
+
+        etag = self._file_etag(st)
+        last_modified = self.date_time_string(st.st_mtime)
+        if_none_match = self.headers.get("If-None-Match")
+        if if_none_match and if_none_match == etag:
+            self._send_304(etag, last_modified)
+            return
+
+        data = target.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "public, must-revalidate, max-age=0")
+        self.send_header("ETag", etag)
+        self.send_header("Last-Modified", last_modified)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def handle_everything(self, path: str, query: str):
+        user = self._require_user()
+        if not user:
+            self.send_error(401, "未登录")
+            return
+
+        if path == "/everything/" or path == "/everything/index.html":
+            self._serve_static_subdir("everything/index.html")
+            return
+
+        if path.endswith((".html", ".js", ".css", ".ico", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp")):
+            rel = path[1:]
+            if "/" not in rel or rel.startswith("everything/") or rel.startswith("admin/"):
+                self._serve_static_subdir(rel)
+            else:
+                self.send_error(404)
+            return
+
+        if path == "/everything/api/list":
+            self.api_everything_list(query)
+        elif path == "/everything/api/search":
+            self.api_everything_search(query)
+        elif path == "/everything/api/images":
+            self.api_everything_images(query)
+        elif path == "/everything/api/videos":
+            self.api_everything_videos(query)
+        elif path == "/everything/api/mhtml":
+            self.api_everything_mhtml(query)
+        elif path == "/everything/api/download":
+            self.api_everything_download(query)
+        elif path == "/everything/api/view":
+            self.api_everything_view(query)
+        else:
+            self.send_error(404)
+
+    def api_everything_list(self, query: str):
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        params = urllib.parse.parse_qs(query)
+        mount = params.get("mount", [""])[0]
+        path = params.get("path", [""])[0]
+        mount_points = self._get_mount_points_for_user(user)
+        target = mount if mount else path
+        result = list_directory(target, mount_points)
+        if result.get("success"):
+            self._send_json(200, result, self._extra_headers() or None)
+        else:
+            self._send_json(403 if result.get("error") == "路径超出挂载点范围" else 400, result, self._extra_headers() or None)
+
+    def api_everything_search(self, query: str):
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        params = urllib.parse.parse_qs(query)
+        q = params.get("q", [""])[0].strip()
+        mount_points = self._get_mount_points_for_user(user)
+        results = search_files(q, mount_points)
+        self._send_json(200, {"success": True, "results": results, "total": len(results), "query": q}, self._extra_headers() or None)
+
+    def api_everything_images(self, query: str):
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        params = urllib.parse.parse_qs(query)
+        path = params.get("path", [""])[0]
+        mount_points = self._get_mount_points_for_user(user)
+        result = get_images_in_directory(path, mount_points)
+        if result.get("success"):
+            self._send_json(200, result, self._extra_headers() or None)
+        else:
+            self._send_json(400, result, self._extra_headers() or None)
+
+    def api_everything_videos(self, query: str):
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        params = urllib.parse.parse_qs(query)
+        path = params.get("path", [""])[0]
+        mount_points = self._get_mount_points_for_user(user)
+        result = get_douyin_videos(path, mount_points)
+        if result.get("success"):
+            self._send_json(200, result, self._extra_headers() or None)
+        else:
+            self._send_json(400, result, self._extra_headers() or None)
+
+    def api_everything_mhtml(self, query: str):
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        params = urllib.parse.parse_qs(query)
+        path = params.get("path", [""])[0]
+        mount_points = self._get_mount_points_for_user(user)
+        if not is_path_safe(path, mount_points):
+            self._send_error(403, "路径超出挂载点范围")
+            return
+        if not os.path.isfile(path):
+            self._send_error(404, "文件不存在")
+            return
+        if os.path.splitext(path)[1].lower() not in (".mht", ".mhtml"):
+            self._send_error(400, "不支持的文件类型")
+            return
+        try:
+            html_content = parse_mhtml_file(path)
+            self._send_json(200, {"success": True, "html": html_content, "name": os.path.basename(path)}, self._extra_headers() or None)
+        except Exception as e:
+            self._send_error(500, f"解析失败: {e}")
+
+    def api_everything_download(self, query: str):
+        user = self._require_user()
+        if not user:
+            self.send_error(401, "未登录")
+            return
+        params = urllib.parse.parse_qs(query)
+        path = params.get("path", [""])[0]
+        mount_points = self._get_mount_points_for_user(user)
+        info = get_file_info(path, mount_points)
+        if not info:
+            self.send_error(403, "禁止访问")
+            return
+        mime, file_path, _size = info
+        self._send_file_stream(Path(file_path), content_type=mime, as_attachment=True)
+
+    def api_everything_view(self, query: str):
+        user = self._require_user()
+        if not user:
+            self.send_error(401, "未登录")
+            return
+        params = urllib.parse.parse_qs(query)
+        path = params.get("path", [""])[0]
+        mount_points = self._get_mount_points_for_user(user)
+        info = get_file_info(path, mount_points)
+        if not info:
+            self.send_error(403, "禁止访问")
+            return
+        mime, file_path, _size = info
+        self._send_file_stream(Path(file_path), content_type=mime, as_attachment=False)
+
+    def api_everything_upload(self):
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        content_type = self.headers.get("Content-Type", "")
+        if not content_type.startswith("multipart/form-data"):
+            self._send_error(400, "需要 multipart/form-data")
+            return
+        form = cgi.FieldStorage(fp=self.rfile, headers=self.headers, environ={"REQUEST_METHOD": "POST"})
+        uploaded = []
+        if "file" in form and form["file"].file:
+            fields = form["file"] if isinstance(form["file"], list) else [form["file"]]
+            for field in fields:
+                if not field.filename:
+                    continue
+                filename = os.path.basename(field.filename)
+                relative_path = ""
+                if "relative_path" in form and form["relative_path"].value:
+                    raw_rel = form["relative_path"].value.strip().replace("\\", "/").lstrip("/")
+                    norm = os.path.normpath(raw_rel)
+                    if norm.startswith("..") or os.path.isabs(norm):
+                        relative_path = os.path.basename(raw_rel)
+                    else:
+                        relative_path = raw_rel
+                if relative_path:
+                    dest = self.app.config.upload_dir / relative_path
+                else:
+                    dest = self.app.config.upload_dir / filename
+                if dest.exists():
+                    # 目标已存在，按时间戳建子目录再存（保留原相对结构）
+                    sub_dir = self.app.config.upload_dir / datetime.datetime.now().strftime("%Y%m%d%H%M%S")
+                    sub_dir.mkdir(parents=True, exist_ok=True)
+                    dest = sub_dir / dest.relative_to(self.app.config.upload_dir)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with open(dest, "wb") as f:
+                    while True:
+                        chunk = field.file.read(65536)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                # 若客户端传来原修改时间，则回写文件的 mtime
+                if "last_modified_ms" in form and form["last_modified_ms"].value:
+                    try:
+                        mtime = int(form["last_modified_ms"].value) / 1000
+                        atime = dest.stat().st_atime
+                        os.utime(dest, (atime, mtime))
+                    except Exception:
+                        pass
+                uploaded.append({"name": dest.name, "path": str(dest)})
+        self._send_json(200, {"success": True, "uploaded": uploaded}, self._extra_headers() or None)
+
+    def handle_admin(self, path: str, query: str):
+        admin = require_admin(self.app.db, self.headers.get("Cookie"))
+        if not admin:
+            self._send_error(403, "无权限")
+            return
+
+        if path == "/admin/" or path == "/admin/index.html":
+            self._serve_static_subdir("admin/index.html")
+            return
+
+        if path.endswith((".html", ".js", ".css", ".ico", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp")):
+            rel = path[1:]
+            if rel.startswith("admin/"):
+                self._serve_static_subdir(rel)
+            else:
+                self.send_error(404)
+            return
+
+        if path == "/admin/api/users":
+            self.api_admin_users()
+        elif path.startswith("/admin/api/users/"):
+            rest = path[len("/admin/api/users/"):]
+            if "/" in rest:
+                uid, action = rest.split("/", 1)
+                if action == "mounts":
+                    self.api_admin_user_mounts(uid)
+                elif action == "password":
+                    self.api_admin_reset_password(uid)
+                elif action == "bookmarks":
+                    self.api_admin_user_bookmarks(uid)
+                elif action == "posts":
+                    self.api_admin_user_posts(uid)
+                else:
+                    self.send_error(404)
+            else:
+                self.api_admin_user_detail(rest)
+        elif path == "/admin/api/stats":
+            self.api_admin_stats()
+        elif path == "/admin/api/backup":
+            self.api_admin_backup_db()
+        elif path == "/admin/api/backups":
+            self.api_admin_backups()
+        else:
+            self.send_error(404)
+
+    def api_admin_users(self):
+        admin = require_admin(self.app.db, self.headers.get("Cookie"))
+        if not admin:
+            self._send_error(403, "无权限")
+            return
+        users = self.app.db.get_all_users()
+        result = []
+        for u in users:
+            result.append({
+                "uid": u["uid"],
+                "username": u["username"],
+                "avatar": u.get("avatar"),
+                "cover": u.get("cover"),
+                "bio": u.get("bio"),
+                "is_admin": bool(u.get("is_admin")),
+                "created_at": u["created_at"],
+                "updated_at": u["updated_at"],
+                "bookmarks_count": self.app.db.get_bookmarks_count(u["uid"]),
+                "posts_count": self.app.db.get_posts_count(u["uid"]),
+            })
+        self._send_json(200, {"success": True, "users": result})
+
+    def api_admin_user_detail(self, uid: str):
+        admin = require_admin(self.app.db, self.headers.get("Cookie"))
+        if not admin:
+            self._send_error(403, "无权限")
+            return
+        user = self.app.db.get_user_by_uid(uid)
+        if not user:
+            self._send_error(404, "用户不存在")
+            return
+        self._send_json(200, {
+            "success": True,
+            "user": {
+                "uid": user["uid"],
+                "username": user["username"],
+                "avatar": user.get("avatar"),
+                "cover": user.get("cover"),
+                "bio": user.get("bio"),
+                "is_admin": bool(user.get("is_admin")),
+                "created_at": user["created_at"],
+                "updated_at": user["updated_at"],
+            },
+            "mount_points": self.app.db.get_user_mount_points(uid),
+            "global_mount_points": self.app.config.get_mount_points(),
+        })
+
+    def api_admin_user_mounts(self, uid: str):
+        admin = require_admin(self.app.db, self.headers.get("Cookie"))
+        if not admin:
+            self._send_error(403, "无权限")
+            return
+        user = self.app.db.get_user_by_uid(uid)
+        if not user:
+            self._send_error(404, "用户不存在")
+            return
+        data = self._read_json()
+        mounts = data.get("mounts", {})
+        if not isinstance(mounts, dict):
+            self._send_error(400, "mounts 必须是对象")
+            return
+        global_pool = self.app.config.get_mount_points()
+        filtered = {}
+        for name, path in mounts.items():
+            if name in global_pool and global_pool[name] == path:
+                filtered[name] = path
+        self.app.db.set_user_mount_points(uid, filtered)
+        self._send_json(200, {"success": True})
+
+    def api_admin_delete_user(self, uid: str):
+        admin = require_admin(self.app.db, self.headers.get("Cookie"))
+        if not admin:
+            self._send_error(403, "无权限")
+            return
+        if uid == "719":
+            self._send_error(403, "不能删除内置管理员")
+            return
+        try:
+            cleanup_unused_files(self.app.config, self.app.db, uid)
+        except Exception:
+            pass
+        ok = self.app.db.delete_user_cascade(uid)
+        self._send_json(200 if ok else 400, {"success": ok})
+
+    def api_admin_reset_password(self, uid: str):
+        admin = require_admin(self.app.db, self.headers.get("Cookie"))
+        if not admin:
+            self._send_error(403, "无权限")
+            return
+        data = self._read_json()
+        new_password = data.get("password", "")
+        if len(new_password) < 6:
+            self._send_error(400, "密码至少 6 位")
+            return
+        self.app.db.update_user_password(uid, hash_password(new_password))
+        self._send_json(200, {"success": True})
+
+    def api_admin_user_bookmarks(self, uid: str):
+        admin = require_admin(self.app.db, self.headers.get("Cookie"))
+        if not admin:
+            self._send_error(403, "无权限")
+            return
+        bookmarks = self.app.db.get_bookmarks(uid)
+        folders = self.app.db.get_folders(uid)
+        self._send_json(200, {"success": True, "bookmarks": bookmarks, "folders": folders})
+
+    def api_admin_user_posts(self, uid: str):
+        admin = require_admin(self.app.db, self.headers.get("Cookie"))
+        if not admin:
+            self._send_error(403, "无权限")
+            return
+        posts = self.app.db.get_posts(uid, limit=1000, offset=0)
+        self._send_json(200, {"success": True, "posts": posts})
+
+    def api_admin_stats(self):
+        admin = require_admin(self.app.db, self.headers.get("Cookie"))
+        if not admin:
+            self._send_error(403, "无权限")
+            return
+        users = self.app.db.get_all_users()
+        total_posts = sum(self.app.db.get_posts_count(u["uid"]) for u in users)
+        total_bookmarks = sum(self.app.db.get_bookmarks_count(u["uid"]) for u in users)
+        uptime = (datetime.datetime.now() - self.app.started_at).total_seconds()
+        global_mount_points = self.app.config.get_mount_points()
+        table_counts = {}
+        for table in ["users", "posts", "bookmarks", "bookmark_folders", "post_columns", "sessions"]:
+            try:
+                c = self.app.db._conn().cursor()
+                row = c.execute(f"SELECT COUNT(*) AS cnt FROM {table}").fetchone()
+                table_counts[table] = row["cnt"] if row else 0
+            except Exception:
+                table_counts[table] = 0
+        self._send_json(200, {
+            "success": True,
+            "stats": {
+                "user_count": len(users),
+                "post_count": total_posts,
+                "bookmark_count": total_bookmarks,
+                "db_size_bytes": self.app.db.get_db_size_bytes(),
+                "uptime_seconds": int(uptime),
+                "global_mount_points": global_mount_points,
+                "global_mount_count": len(global_mount_points),
+                "table_counts": table_counts,
+            },
+        })
+
+    def api_admin_backup_db(self):
+        admin = require_admin(self.app.db, self.headers.get("Cookie"))
+        if not admin:
+            self._send_error(403, "无权限")
+            return
+        try:
+            backups_dir = self.app.config.data_dir / "backups"
+            backups_dir.mkdir(parents=True, exist_ok=True)
+            timestamp = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
+            dest = backups_dir / f"site-backup-{timestamp}.db"
+            shutil.copy2(str(self.app.config.db_path), str(dest))
+            self._send_json(200, {"success": True, "filename": dest.name, "path": str(dest)})
+        except Exception as e:
+            self._send_error(500, f"备份失败: {e}")
+
+    def api_admin_backups(self):
+        admin = require_admin(self.app.db, self.headers.get("Cookie"))
+        if not admin:
+            self._send_error(403, "无权限")
+            return
+        try:
+            backups_dir = self.app.config.data_dir / "backups"
+            backups = []
+            if backups_dir.exists():
+                for path in sorted(backups_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+                    if not path.is_file():
+                        continue
+                    stat = path.stat()
+                    backups.append({
+                        "name": path.name,
+                        "size": stat.st_size,
+                        "size_formatted": format_size(stat.st_size),
+                        "created_at": int(stat.st_mtime),
+                    })
+            self._send_json(200, {"success": True, "backups": backups})
+        except Exception as e:
+            self._send_error(500, f"获取备份列表失败: {e}")
+
+    def api_admin_delete_user_bookmark(self, uid: str, bid: str):
+        admin = require_admin(self.app.db, self.headers.get("Cookie"))
+        if not admin:
+            self._send_error(403, "无权限")
+            return
+        try:
+            bid_int = int(bid)
+        except ValueError:
+            self._send_error(400, "ID 无效")
+            return
+        ok = self.app.db.delete_bookmark(uid, bid_int)
+        self._send_json(200 if ok else 400, {"success": ok})
+
+    def api_admin_delete_user_post(self, uid: str, pid: str):
+        admin = require_admin(self.app.db, self.headers.get("Cookie"))
+        if not admin:
+            self._send_error(403, "无权限")
+            return
+        try:
+            pid_int = int(pid)
+        except ValueError:
+            self._send_error(400, "ID 无效")
+            return
+        deleted_post = self.app.db.get_post(uid, pid_int)
+        ok = self.app.db.delete_post(uid, pid_int)
+        cleanup_info = None
+        if ok and deleted_post:
+            try:
+                deleted, freed = cleanup_unused_files(self.app.config, self.app.db, uid, deleted_post)
+                cleanup_info = {"deleted": deleted, "freed_bytes": freed}
+            except Exception:
+                pass
+        self._send_json(200 if ok else 400, {"success": ok, "cleanup": cleanup_info})
+
 
 def create_server(config: Config) -> ThreadingHTTPServer:
     app = AppContext(config)
@@ -460,12 +2572,27 @@ def create_server(config: Config) -> ThreadingHTTPServer:
     port = int(config.get("server", "port", "8080"))
 
     class BoundHandler(Handler):
-        app = app
+        pass
 
-    # Support IPv6 dual-stack when host is '::'
-    if host == "::":
-        server = ThreadingHTTPServer((host, port), BoundHandler, bind_and_activate=False)
-        server.address_family = socket.AF_INET6
+    BoundHandler.app = app
+
+    # Determine address family based on host.
+    is_ipv6 = ":" in host
+    is_dual_stack = host in ("::", "0.0.0.0")
+
+    if is_ipv6 or is_dual_stack:
+        bind_host = "::" if is_dual_stack else host
+
+        class IPv6Server(ThreadingHTTPServer):
+            address_family = socket.AF_INET6
+
+        server = IPv6Server((bind_host, port), BoundHandler, bind_and_activate=False)
+        if is_dual_stack:
+            try:
+                # Dual-stack: allow IPv4 connections on IPv6 socket.
+                server.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            except (OSError, AttributeError):
+                pass
         server.server_bind()
         server.server_activate()
     else:
