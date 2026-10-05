@@ -491,14 +491,14 @@ button:hover { opacity: 0.9; }
 }
 .module-menu-item:hover { background: #f2f2f2; opacity: 1; }
 
-/* 勾选用 CSS 画，不依赖字体是否含 ✓ 字形 */
+/* 勾选完全由 CSS 画：字符 ✓ 会与这个勾叠加成「双勾」，且颜色不可控 */
 .module-menu-check {
     width: 14px;
     height: 14px;
     flex-shrink: 0;
     position: relative;
 }
-.module-menu-check:not(:empty)::before {
+.module-menu-check.is-checked::before {
     content: '';
     position: absolute;
     left: 4px;

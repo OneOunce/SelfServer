@@ -388,9 +388,11 @@ const app = {
         this.moduleRail.oncontextmenu = (e) => {
             e.preventDefault();
             e.stopPropagation();
-            check.textContent = this.moduleAutoFollow ? '✓' : '';
-            const expanded = this.moduleNarrow ? this.moduleExpanded : true;
-            check2.textContent = expanded ? '' : '✓';
+            // 用 class 切换勾选，不要塞字符 ✓（会与 CSS 画的勾叠加）
+            check.classList.toggle('is-checked', this.moduleAutoFollow);
+            // 以用户设定的展开状态为准；滚动临时收起成图标条时不算「收起」
+            const expanded = this.moduleExpanded;
+            check2.classList.toggle('is-checked', !expanded);
             text2.textContent = expanded ? '收起面板' : '展开面板';
             menu.hidden = false;
             // 贴边时向内收，避免菜单被视口裁掉
