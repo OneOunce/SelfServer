@@ -41,7 +41,7 @@
     padding: 14px 16px;
     display: flex;
     flex-wrap: wrap;
-    gap: 10px;
+    gap: 8px;
     align-items: flex-start;
 }
 .bookmarks-actions {
@@ -253,27 +253,32 @@
 }
 
 .bookmark-item {
-    display: inline-flex;
+    display: flex;
     align-items: center;
     gap: 6px;
-    padding: 8px 12px;
+    /* 固定宽度：不同视口下一行能放几个是固定的，且换行后仍与上一行逐列对齐 */
+    width: 148px;
+    padding: 6px 10px;
     background: #f8f8f8;
     border-radius: 8px;
     cursor: pointer;
     text-decoration: none;
     color: var(--text);
-    font-size: 14px;
+    font-size: 13px;
     user-select: none;
     position: relative;
 }
 .bookmark-item img {
-    width: 18px;
-    height: 18px;
+    width: 16px;
+    height: 16px;
     object-fit: contain;
     flex-shrink: 0;
 }
 .bookmark-item span {
+    min-width: 0;
     white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 .bookmark-item.dragging {
     opacity: 0.5;
