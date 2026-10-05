@@ -163,6 +163,7 @@ const app = {
         const allowed = this.moduleList().some(m => m.id === saved);
         this.currentModule = '__init__';
         this.switchModule(allowed ? saved : 'moments');
+        this._syncRail();
     },
 
     normalizeImageUrl(path) {
@@ -307,59 +308,84 @@ const app = {
     },
 
 
+    bindModulePicker() {
+        this.moduleRail = document.getElementById('module-rail');
+        this.moduleGrid = document.getElementById('module-grid');
+        this.moduleCollapse = document.getElementById('module-collapse');
+        this.moduleCollapseGlyph = document.getElementById('module-collapse-glyph');
+        this.moduleCollapseLabel = document.getElementById('module-collapse-label');
+        this.moduleAuto = document.getElementById('module-auto');
+        if (!this.moduleRail || !this.moduleGrid) return;
+
+        this.moduleAutoFollow = true;   // 是否跟随滚动自动收起/展开
+        this.moduleExpanded = true;      // 手动状态下的展开与否
+        this.moduleScrollTimer = null;
+
+        this.moduleGrid.onclick = (e) => {
+            const item = e.target.closest('.module-item');
+            if (!item) return;
+            e.preventDefault();
+            this.switchModule(item.dataset.module);
+        };
+        this.moduleCollapse.onclick = (e) => {
+            e.preventDefault();
+            // 手动操作后不再跟随滚动，除非点「自动跟随」恢复
+            this.moduleAutoFollow = false;
+            this.moduleExpanded = !this.moduleExpanded;
+            this._syncRail();
+        };
+        this.moduleAuto.onclick = (e) => {
+            e.preventDefault();
+            this.moduleAutoFollow = true;
+            this.moduleExpanded = true;
+            this._syncRail();
+        };
+
+        // 滚动时收回，静止后自动展开
+        window.addEventListener('scroll', () => {
+            if (!this.moduleAutoFollow) return;
+            this._setRailCollapsed(true);
+            clearTimeout(this.moduleScrollTimer);
+            this.moduleScrollTimer = setTimeout(() => {
+                if (this.moduleAutoFollow) this._setRailCollapsed(false);
+            }, 420);
+        }, { passive: true });
+    },
+
+    _setRailCollapsed(collapsed) {
+        if (!this.moduleRail) return;
+        this.moduleRail.classList.toggle('is-auto-collapsed', collapsed);
+    },
+
+    /** 同步导航栏的展开状态与按钮文案。 */
+    _syncRail() {
+        if (!this.moduleRail) return;
+        const expanded = this.moduleExpanded;
+        this.moduleRail.classList.toggle('is-expanded', expanded);
+        this.moduleCollapseGlyph.textContent = expanded ? '‹' : '›';
+        this.moduleCollapseLabel.textContent = expanded ? '收起' : '展开';
+        this.moduleCollapse.title = expanded ? '收起' : '展开';
+        this.moduleAuto.hidden = this.moduleAutoFollow;
+        if (this.moduleAutoFollow) this._setRailCollapsed(false);
+    },
+
     moduleList() {
         // 游客只有只读权限，不显示会产生写操作的模块
         const guest = !!(this.user && this.user.is_guest);
         const list = [
             { id: 'moments', name: '动态', icon: '📝', views: ['editor-component', 'posts-component'] },
             { id: 'bookmarks', name: '书签', icon: '🔖', views: ['bookmarks-component'] },
-            { id: 'resources', name: '资源', icon: '🗂', views: ['resources-component'] },
+            { id: 'resources', name: '资源', icon: '📁', views: ['resources-component'] },
             { id: 'video', name: '下载视频', icon: '⬇️', views: ['video-component'], hidden: guest },
         ];
         return list.filter(m => !m.hidden);
-    },
-
-    bindModulePicker() {
-        this.moduleTrigger = document.getElementById('module-trigger');
-        this.modulePanel = document.getElementById('module-panel');
-        this.moduleGrid = document.getElementById('module-grid');
-        if (!this.moduleTrigger || !this.modulePanel || !this.moduleGrid) return;
-
-        this.moduleTrigger.onclick = (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            this.toggleModulePanel();
-        };
-        this.moduleGrid.onclick = (e) => {
-            const item = e.target.closest('.module-item');
-            if (!item) return;
-            e.preventDefault();
-            e.stopPropagation();
-            this.switchModule(item.dataset.module);
-            this.toggleModulePanel(false);
-        };
-        document.addEventListener('click', (e) => {
-            if (this.modulePanel.hidden) return;
-            if (e.target.closest('.module-picker')) return;
-            this.toggleModulePanel(false);
-        });
-        document.addEventListener('keydown', (e) => {
-            if (e.key === 'Escape' && !this.modulePanel.hidden) this.toggleModulePanel(false);
-        });
-    },
-
-    toggleModulePanel(force) {
-        const show = force === undefined ? this.modulePanel.hidden : force;
-        this.modulePanel.hidden = !show;
-        this.moduleTrigger.setAttribute('aria-expanded', show ? 'true' : 'false');
-        this.moduleTrigger.classList.toggle('is-open', show);
     },
 
     renderModuleGrid() {
         if (!this.moduleGrid) return;
         this.moduleGrid.innerHTML = this.moduleList().map(m => (
             '<button type="button" class="module-item' + (m.id === this.currentModule ? ' is-active' : '')
-            + '" data-module="' + m.id + '">'
+            + '" data-module="' + m.id + '" title="' + m.name + '">'
             + '<span class="module-item-icon">' + m.icon + '</span>'
             + '<span class="module-item-name">' + m.name + '</span>'
             + '</button>'
@@ -377,11 +403,6 @@ const app = {
         document.querySelectorAll('.module-view').forEach(el => {
             el.hidden = !active.has(el.id);
         });
-
-        const icon = document.getElementById('module-trigger-icon');
-        const name = document.getElementById('module-trigger-name');
-        if (icon) icon.textContent = target.icon;
-        if (name) name.textContent = target.name;
 
         // 后台模块停掉轮询与内嵌页面，前台模块才恢复
         if (window.VideoModule) {

@@ -52,19 +52,6 @@
                     </div>
                 </div>
                 <div class="profile-bar">
-                    <div class="module-picker">
-                        <button type="button" id="module-trigger" class="module-trigger" aria-haspopup="true" aria-expanded="false">
-                            <span class="module-trigger-icon" id="module-trigger-icon">📝</span>
-                            <span class="module-trigger-name" id="module-trigger-name">动态</span>
-                            <span class="module-trigger-grid" aria-hidden="true">
-                                <i></i><i></i><i></i><i></i>
-                            </span>
-                        </button>
-                        <div id="module-panel" class="module-panel" hidden>
-                            <div class="module-panel-title">模块</div>
-                            <div class="module-grid" id="module-grid"></div>
-                        </div>
-                    </div>
                     <div class="profile-info">
                         <div class="profile-name" id="nav-username"></div>
                         <div class="profile-bio" id="nav-bio"></div>
@@ -84,6 +71,24 @@
                 <div id="editor-component" class="module-view" data-module="moments" hidden></div>
                 <div id="posts-component" class="module-view" data-module="moments" hidden></div>
             </main>
+
+            <!-- 模块导航：桌面端左侧悬浮，窄屏转为底部标签栏 -->
+            <nav id="module-rail" class="module-rail" aria-label="模块导航">
+                <div class="module-rail-head">
+                    <span class="module-rail-title">模块</span>
+                </div>
+                <div class="module-rail-list" id="module-grid"></div>
+                <div class="module-rail-foot">
+                    <button type="button" id="module-auto" class="module-rail-btn module-auto-btn" title="恢复自动跟随（滚动时收起）" hidden>
+                        <span class="module-rail-glyph">◉</span>
+                        <span class="module-rail-label">自动跟随</span>
+                    </button>
+                    <button type="button" id="module-collapse" class="module-rail-btn module-collapse-btn" title="收起">
+                        <span class="module-rail-glyph" id="module-collapse-glyph">‹</span>
+                        <span class="module-rail-label" id="module-collapse-label">收起</span>
+                    </button>
+                </div>
+            </nav>
         </div>
 
         <!-- Settings modal -->
