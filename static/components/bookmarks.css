@@ -200,6 +200,19 @@
     border-radius: 8px;
 }
 
+/* 排序模式下的拖拽提示，与标签墙保持一致的视觉语言 */
+.bookmark-list-item[draggable="true"],
+.bookmark-nav-item[draggable="true"] { cursor: move; }
+.bookmark-list-item.dragging,
+.bookmark-nav-item.dragging { opacity: 0.5; }
+.bookmark-list-item[draggable="true"]:hover {
+    background: #e8f7ef;
+    box-shadow: inset 0 0 0 1px var(--primary);
+}
+.bookmark-nav-item[draggable="true"]:hover {
+    background: #e8f7ef;
+}
+
 @media (max-width: 600px) {
     .bookmarks-list { flex-direction: column; }
     .bookmark-folder-nav {

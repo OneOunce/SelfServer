@@ -124,13 +124,13 @@ class BookmarksManager {
         this.render();
     }
 
-    /** 切换按钮显示当前所处的形态，悬停提示写明点后会变成什么。 */
+    /** 切换按钮显示当前所处的形态。按要求不设 title，避免长时间悬停弹出文字框。 */
     _syncViewButton() {
         const btn = document.getElementById('btn-toggle-bookmark-view');
         if (!btn) return;
         const isList = this.bookmarkView === 'list';
         btn.textContent = isList ? '▤ 列表' : '▦ 标签';
-        btn.title = isList ? '切换为标签墙视图' : '切换为书签列表视图';
+        btn.removeAttribute('title');
     }
 
     /** 列表视图：左栏文件夹树，右栏所选文件夹内的书签。 */
@@ -182,12 +182,32 @@ class BookmarksManager {
                             this.listFolderId = folder.id;
                             this.renderListView();
                         };
+                        if (this.editingBookmarks) {
+                            item.draggable = true;
+                            item.ondragstart = (e) => {
+                                e.stopPropagation();
+                                this.draggingBookmarkItem = { type: 'folder', id: folder.id, parentId: parentId };
+                                item.classList.add('dragging');
+                            };
+                            item.ondragend = (e) => {
+                                e.stopPropagation();
+                                this.draggingBookmarkItem = null;
+                                item.classList.remove('dragging');
+                            };
+                            item.ondragover = (e) => { e.preventDefault(); };
+                            item.ondrop = (e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                this.handleBookmarkItemDrop(e, parentId, 'folder', folder.id, item);
+                            };
+                        }
                         item.oncontextmenu = (e) => {
                             e.preventDefault();
                             e.stopPropagation();
                             this.showFolderContextMenu(e, folder);
                         };
                         nav.appendChild(item);
+
                     } catch (err) {
                         console.warn('[bookmarks] skip folder', folder && folder.id, err);
                     }
@@ -203,6 +223,30 @@ class BookmarksManager {
         rootItem.onclick = () => { this.listFolderId = mainId; this.renderListView(); };
         nav.appendChild(rootItem);
         buildNav(mainId, 0);
+
+        if (this.editingBookmarks) {
+            // 拖到栏内空白处 = 放到末尾
+            nav.ondragover = (e) => { e.preventDefault(); };
+            nav.ondrop = (e) => {
+                e.preventDefault();
+                const dragged = this.draggingBookmarkItem;
+                if (!dragged) return;
+                this.reorderBookmarkItems(mainId, dragged, this.getMixedBookmarkItems(mainId).length);
+            };
+            panel.ondragover = (e) => { e.preventDefault(); };
+            panel.ondrop = (e) => {
+                e.preventDefault();
+                const dragged = this.draggingBookmarkItem;
+                if (!dragged) return;
+                const target = this.listFolderId;
+                this.reorderBookmarkItems(target, dragged, this.getMixedBookmarkItems(target).length);
+            };
+        } else {
+            nav.ondragover = null;
+            nav.ondrop = null;
+            panel.ondragover = null;
+            panel.ondrop = null;
+        }
 
         if (!this.folders.some(f => f.parent_id === mainId && f.id !== mainId)) {
             const hint = document.createElement('div');
@@ -233,7 +277,7 @@ class BookmarksManager {
         });
     }
 
-    /** 列表视图的单行书签，样式与标签墙不同但行为一致。 */
+    /** 列表视图的单行书签，样式与标签墙不同但行为一致（含排序模式下的拖拽）。 */
     renderListItem(bookmark) {
         const el = document.createElement('a');
         el.className = 'bookmark-list-item';
@@ -252,6 +296,27 @@ class BookmarksManager {
         url.className = 'bookmark-list-url';
         url.textContent = bookmark.url;
         el.append(icon, name, url);
+
+        if (this.editingBookmarks) {
+            const folderId = this.listFolderId;
+            el.draggable = true;
+            el.ondragstart = (e) => {
+                e.stopPropagation();
+                this.draggingBookmarkItem = { type: 'bookmark', id: bookmark.id, parentId: folderId };
+                el.classList.add('dragging');
+            };
+            el.ondragend = (e) => {
+                e.stopPropagation();
+                this.draggingBookmarkItem = null;
+                el.classList.remove('dragging');
+            };
+            el.ondragover = (e) => { e.preventDefault(); };
+            el.ondrop = (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                this.handleBookmarkItemDrop(e, folderId, 'bookmark', bookmark.id, el);
+            };
+        }
 
         el.oncontextmenu = (e) => {
             e.preventDefault();
