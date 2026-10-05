@@ -42,7 +42,12 @@ class BookmarksManager {
         const tree = document.getElementById('bookmarks-tree');
         const list = document.getElementById('bookmarks-list');
         if (tree) tree.hidden = this.bookmarkView === 'list';
-        if (list) list.hidden = this.bookmarkView !== 'list';
+        if (list) {
+            list.hidden = this.bookmarkView !== 'list';
+            // .hidden 类是 display:none !important，只改 hidden 属性移不掉它，
+            // 旧版缓存的 HTML 正是写成 class="... hidden"，这里一并清掉
+            list.classList.remove('hidden');
+        }
         if (this.bookmarkView === 'list') {
             this.renderListView();
             return;
