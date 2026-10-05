@@ -2356,14 +2356,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def api_video_status(self, user: dict):
-        manager = self.app.video
-        mount_points = self._get_mount_points_for_user(user)
-        # 每次查看都把当前用户的挂载点同步为模块白名单，防止越界下载
-        try:
-            manager.sync_allowed_dirs(mount_points)
-        except Exception:
-            pass
-        state = manager.status(mount_points)
+        # 状态查询只读：config.json 由所有用户与运行中实例共享，
+        # 在轮询里写盘会让多用户互相覆盖并产生每秒级磁盘写入。
+        state = self.app.video.status(self._get_mount_points_for_user(user))
         state["success"] = True
         self._send_json(200, state, self._extra_headers() or None)
 

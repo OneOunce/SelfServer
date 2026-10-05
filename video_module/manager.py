@@ -209,7 +209,7 @@ class VideoDownloaderManager:
             port, info = found
             result["running"] = True
             result["port"] = port
-            result["dir"] = str(info.get("dir") or self.read_config().get("dir") or "")
+            result["dir"] = self.visible_dir(mount_points, str(info.get("dir") or ""))
             result["runtime"] = {
                 "ytdlp": bool(info.get("ytdlp")),
                 "ffmpeg": bool(info.get("ffmpeg")),
@@ -224,7 +224,7 @@ class VideoDownloaderManager:
                 result["message"] = "未找到 JavaScript 运行时，YouTube 等站点可能解析失败"
             return result
 
-        result["dir"] = str(self.read_config().get("dir") or "")
+        result["dir"] = self.visible_dir(mount_points)
         result["message"] = "视频下载服务未运行"
         return result
 
@@ -339,9 +339,19 @@ class VideoDownloaderManager:
     # ---------- 目录 ----------
 
     def sync_allowed_dirs(self, mount_points: Dict[str, str]) -> None:
-        """把宿主允许的挂载点写进模块白名单，并让当前目录落在白名单内。"""
-        allowed = [p for p in mount_points.values() if p]
+        """把宿主允许的挂载点并入模块白名单，并保证当前目录落在白名单内。
+
+        白名单只增不减：每个条目都来自某个用户显式可见的挂载点，避免多用户
+        交替调用时互相抹掉对方已授权的目录。
+
+        只在启动服务与用户显式选择目录时调用。状态查询不得调用本方法：
+        config.json 是所有用户与运行中实例共享的，轮询时写入会互相覆盖。
+        """
         conf = self.read_config()
+        allowed: List[str] = [p for p in (conf.get("allowedDirs") or []) if p]
+        for path in mount_points.values():
+            if path and path not in allowed:
+                allowed.append(path)
         current = str(conf.get("dir") or "")
         if allowed and not self._dir_in(allowed, current):
             current = allowed[0]
@@ -354,6 +364,18 @@ class VideoDownloaderManager:
             self.write_config(updates)
         except RuntimeError:
             pass    # 模块目录不可写时不阻断页面，仅白名单未生效
+
+    def visible_dir(self, mount_points: Dict[str, str], current_dir: str = "") -> str:
+        """返回该用户可见的下载目录，只读不落盘。
+
+        优先用运行中实例的实际目录（它必然在白名单内），其次是配置文件里
+        仍对该用户可见的目录，最后回落到该用户的第一个挂载点。
+        """
+        allowed = [p for p in mount_points.values() if p]
+        for candidate in (current_dir, str(self.read_config().get("dir") or "")):
+            if candidate and self._dir_in(allowed, candidate):
+                return candidate
+        return allowed[0] if allowed else ""
 
     @staticmethod
     def _dir_in(allowed: List[str], candidate: str) -> bool:
@@ -382,7 +404,9 @@ class VideoDownloaderManager:
         if not self._dir_in(list(mount_points.values()), target):
             return {"ok": False, "message": "该目录不在你可见的挂载点范围内"}
         try:
-            self.write_config({"dir": os.path.normpath(target), "allowedDirs": list(mount_points.values())})
+            # 先并入白名单（只增不减），再落本次选择，避免抹掉其他用户已授权的目录
+            self.sync_allowed_dirs(mount_points)
+            self.write_config({"dir": os.path.normpath(target), "allowedDirs": self.read_config().get("allowedDirs") or []})
         except RuntimeError as e:
             return {"ok": False, "message": str(e)}
         return {"ok": True, "dir": os.path.normpath(target), "message": "下载目录已更新"}

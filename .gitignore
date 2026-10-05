@@ -31,3 +31,4 @@ Thumbs.db
 video-downloader/bin/
 video-downloader/config.json
 video-downloader/dist/
+video-downloader/bin/.tmp/

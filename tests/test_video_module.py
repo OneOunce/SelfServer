@@ -81,6 +81,10 @@ def main():
     TEST_DATA_DIR.mkdir(parents=True, exist_ok=True)
 
     conf_backup = MODULE_CONF.read_text(encoding="utf-8") if MODULE_CONF.exists() else None
+    # 测试必须从干净状态开始：本模块的 config.json 是宿主与运行中实例共享的，
+    # 若沿用真实服务写入的目录，首次同步会把它拉回测试挂载点而导致断言不稳定。
+    if MODULE_CONF.exists():
+        MODULE_CONF.unlink()
     mount = TEST_DATA_DIR.as_posix()
 
     config = Config(TEST_DATA_DIR)
@@ -119,10 +123,12 @@ def main():
         check("状态接口 200", status == 200, f"got {status}")
         check("模块已识别", data.get("available") is True, str(data)[:200])
         check("平台判定可用", data.get("platform_ok") is True, str(data)[:200])
-        check("返回挂载点白名单", data.get("allowed_dirs") == [mount], str(data.get("allowed_dirs")))
+        check("返回挂载点白名单", mount in (data.get("allowed_dirs") or []), str(data.get("allowed_dirs")))
         check("当前目录落在白名单内", same_path(data.get("dir"), mount), str(data.get("dir")))
 
         print("3. 目录白名单")
+        # 预置一条既有授权，验证并集语义不会抹掉其他用户已授权的目录
+        MODULE_CONF.write_text(json.dumps({"dir": mount, "allowedDirs": [mount, "O:/"]}), encoding="utf-8")
         status, _, _ = make_request("/video/api/directory", "POST", {"path": "D:/nope"}, cookie=cookie)
         check("越界目录被拒 403", status == 403, f"got {status}")
         status, _, _ = make_request("/video/api/directory", "POST", {"path": "C:/Windows"}, cookie=cookie)
@@ -131,7 +137,8 @@ def main():
         check("合法目录保存成功", status == 200 and json_body(text).get("success") is True, f"got {status}")
         saved = json.loads(MODULE_CONF.read_text(encoding="utf-8"))
         check("模块配置写入目录", same_path(saved.get("dir"), mount), str(saved))
-        check("模块配置写入白名单", saved.get("allowedDirs") == [mount], str(saved))
+        check("白名单包含所选挂载点", mount in (saved.get("allowedDirs") or []), str(saved))
+        check("白名单保留既有授权项", "O:/" in (saved.get("allowedDirs") or []), str(saved))
 
         print("4. 页面与静态资源")
         status, text, _ = make_request("/video/", cookie=cookie)

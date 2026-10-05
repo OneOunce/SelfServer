@@ -2,7 +2,7 @@
 
 本目录是 [`video-downloader`](https://github.com/Lyee0011/leetools) 的**可拆卸副本**，随 SelfServer 一起分发。
 上游源码为 MIT 许可，原始版权与许可文本保留在 `LICENSE`、`THIRD_PARTY_NOTICES.md` 中。
-本文件记录为了能嵌入 SelfServer 前端而做的**全部**改动，除此之外代码与上游一致。
+本文件记录为了能嵌入 SelfServer 前端、以及适配本机运行环境而做的**全部**改动，除此之外代码与上游一致。
 
 ## 为什么需要改动
 
@@ -16,6 +16,8 @@ const PAGE_CSP = `... frame-ancestors 'none'; ...`;         // 原第 876 行
 
 `X-Frame-Options` 没有可用的 `ALLOW-FROM`（该值已被浏览器废弃），因此只能移除；
 `frame-ancestors` 保留但改为运行时注入，见下。
+
+此外还有一处与嵌入无关、但在本机必须的环境适配（改动四）。
 
 ## 改动一：移除 `X-Frame-Options: DENY`
 
@@ -78,6 +80,18 @@ SelfServer 侧把允许的下载目录限定为该用户已有的文件挂载点
 `/api/config` 原本就返回 `app: APP_ID`、`build`、`instance`、`pid`，所以 SelfServer 探测「这个端口是不是我的下载器」
 不需要额外改动。
 
+## 改动四：临时目录固定到模块内部（本机环境适配）
+
+- 位置：`scripts/runtime.js` 新增 `useModuleTemp()`，`server.js` 启动时调用；`scripts/bootstrap-windows.ps1` 校验阶段设置同名目录
+- 现象：本机 `%LOCALAPPDATA%\Temp` 无法创建目录，`yt-dlp.exe`（PyInstaller 单文件打包）启动即报
+  `[PYI-8524:ERROR] Could not create temporary directory!`，准备脚本最终抛 `yt-dlp is not ready.`
+- 原因：单文件程序每次运行都要把运行时解压到临时目录，而用户临时目录被安全软件或受控文件夹策略阻止
+- 改为：把 `TEMP` / `TMP` 与 `os.tmpdir()` 统一指向 `<模块目录>/bin/.tmp`（必须是绝对路径，
+  PyInstaller 会把该值直接拼进 `python3xx.dll` 的加载路径，相对路径会 LoadLibrary 失败）
+- 影响面：yt-dlp 每次运行、CDP 解析器的临时浏览器 profile（`fs.mkdtempSync(os.tmpdir())`）都随之落到模块目录内，
+  随模块一起删除；`bin/` 与 `bin/.tmp/` 均不入库
+- 关闭方式：设 `VIDEO_DOWNLOADER_NO_TEMP_OVERRIDE=1` 即恢复使用系统临时目录
+
 ## 约定：环境变量
 
 | 变量 | 作用 | 谁设置 |
@@ -85,9 +99,11 @@ SelfServer 侧把允许的下载目录限定为该用户已有的文件挂载点
 | `PORT` | 固定监听端口（不设则从 3210 顺延 10 次） | SelfServer 启动时指定 |
 | `NO_OPEN` | 设为 `1` 时不自动打开浏览器 | SelfServer 启动时固定注入 |
 | `FRAME_ANCESTORS` | 注入 CSP `frame-ancestors` 的来源列表 | SelfServer 启动时传入；手动启动缺省为 `*` |
+| `VIDEO_DOWNLOADER_NO_TEMP_OVERRIDE` | 设为 `1` 时不改写临时目录 | 默认不设置 |
 
 ## 运行组件
 
 `bin/`（`node.exe` / `ffmpeg.exe` / `yt-dlp.exe`，约 183 MB）**不入库**，由本目录自带的
 `scripts/bootstrap-windows.ps1` 与 `视频下载器-Windows.bat` 重建。SelfServer 侧不参与、不下载、不校验这些文件，
 `requirements.txt` 也不因此增加任何依赖。
+

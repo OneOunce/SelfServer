@@ -1,5 +1,6 @@
 'use strict';
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 
@@ -11,4 +12,22 @@ function verifiedRuntime(root, filename, sha256) {
   } catch { return null; }
 }
 
-module.exports = { verifiedRuntime };
+// Some security software or folder policies make the user profile temp folder
+// unusable for PyInstaller-style single-file tools: they cannot create the
+// extraction directory there, so yt-dlp.exe dies with "Could not create temporary
+// directory!". Keep every temporary file inside the tool folder instead, which
+// is already writable and stays within the removable module.
+function useModuleTemp(root) {
+  if (process.env.VIDEO_DOWNLOADER_NO_TEMP_OVERRIDE === '1') return '';
+  // 必须绝对路径：PyInstaller 会把 TEMP 直接拼进 DLL 路径，相对路径会加载失败
+  const dir = path.resolve(root, 'bin', '.tmp');
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    process.env.TEMP = dir;
+    process.env.TMP = dir;
+    os.tmpdir = () => dir;
+    return dir;
+  } catch { return ''; }
+}
+
+module.exports = { verifiedRuntime, useModuleTemp };

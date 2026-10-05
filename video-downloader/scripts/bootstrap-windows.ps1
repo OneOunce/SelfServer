@@ -103,6 +103,13 @@ if (-not (Test-Path -LiteralPath $ManifestPath)) {
 $deps = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $null = Assert-InProject $Bin
 New-Item -ItemType Directory -Force -Path $Bin | Out-Null
+# Keep single-file tools (yt-dlp.exe) inside the module folder. A locked-down or
+# security-scanned user temp folder makes them fail with
+# "Could not create temporary directory!", which surfaces as "yt-dlp is not ready."
+$ModuleTemp = Join-Path $Bin '.tmp'
+New-Item -ItemType Directory -Force -Path $ModuleTemp | Out-Null
+$env:TEMP = $ModuleTemp
+$env:TMP = $ModuleTemp
 $script:DownloadProxy = @($env:HTTPS_PROXY, $env:HTTP_PROXY) | Where-Object { $_ -match '^https?://' } | Select-Object -First 1
 if (-not $script:DownloadProxy) {
     foreach ($proxyPort in @(7897, 7890, 10809)) {

@@ -15,11 +15,15 @@ const crypto = require('crypto');
 const { once } = require('events');
 const { finished } = require('stream/promises');
 const { StringDecoder } = require('string_decoder');
-const { verifiedRuntime } = require('./scripts/runtime');
+const { verifiedRuntime, useModuleTemp } = require('./scripts/runtime');
 const yangshipin = require('./scripts/yangshipin');
 const { describeDownloadError } = require('./scripts/download-errors');
 const browserDiscovery = require('./scripts/browser-resolver');
 const bilibiliDownload = require('./scripts/bilibili-download');
+
+// Must run before any resolver spawns a child process: yt-dlp.exe is a
+// single-file build that unpacks itself into the temp folder on every run.
+const MODULE_TEMP = useModuleTemp(__dirname);
 
 const CONF_PATH = path.join(__dirname, 'config.json');
 const DEFAULT_DIR = path.join(os.homedir(), 'Downloads', '视频素材');
