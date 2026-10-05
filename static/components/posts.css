@@ -39,9 +39,10 @@
     display: flex;
     flex-direction: column;
 }
+/* 展开/收缩按钮：贴卡片内容区左下角（与正文、图片左边缘对齐），不再飘在右侧 */
 .btn-toggle-post {
     position: absolute;
-    right: 0;
+    left: 0;
     bottom: 0;
     width: 42px;
     padding: 2px 0;

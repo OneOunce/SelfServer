@@ -318,7 +318,9 @@ const app = {
         if (!this.moduleRail || !this.moduleGrid) return;
 
         this.moduleAutoFollow = true;   // 是否跟随滚动自动收起/展开
-        this.moduleExpanded = true;      // 手动状态下的展开与否
+        this.moduleNarrow = window.innerWidth <= 900;
+        // 窄屏面板是底部标签栏，收起时整条隐藏，因此默认收起；宽屏默认展开
+        this.moduleExpanded = !this.moduleNarrow;
         this.moduleScrollTimer = null;
 
         this.moduleGrid.onclick = (e) => {
@@ -340,20 +342,38 @@ const app = {
             this.moduleExpanded = true;
             this._syncRail();
         };
+        // 窄屏收起态下面板只剩一个圆形按钮，点它展开
+        this.moduleRail.onclick = (e) => {
+            if (!this.moduleNarrow || this.moduleExpanded) return;
+            e.preventDefault();
+            e.stopPropagation();
+            this.moduleExpanded = true;
+            this._syncRail();
+        };
 
-        // 滚动时收回，静止后自动展开
+        // 滚动时收回，静止后自动展开（仅宽屏，窄屏面板本就默认收起）
         window.addEventListener('scroll', () => {
-            if (!this.moduleAutoFollow) return;
+            if (!this.moduleAutoFollow || this.moduleNarrow) return;
             this._setRailCollapsed(true);
             clearTimeout(this.moduleScrollTimer);
             this.moduleScrollTimer = setTimeout(() => {
-                if (this.moduleAutoFollow) this._setRailCollapsed(false);
+                if (this.moduleAutoFollow && !this.moduleNarrow) this._setRailCollapsed(false);
             }, 420);
         }, { passive: true });
+
+        // 跨越窄屏断点时重置为该形态下的默认状态
+        window.addEventListener('resize', () => {
+            const narrow = window.innerWidth <= 900;
+            if (narrow === this.moduleNarrow) return;
+            this.moduleNarrow = narrow;
+            this.moduleExpanded = !narrow;
+            this.moduleAutoFollow = true;
+            this._syncRail();
+        });
     },
 
     _setRailCollapsed(collapsed) {
-        if (!this.moduleRail) return;
+        if (!this.moduleRail || this.moduleNarrow) return;
         this.moduleRail.classList.toggle('is-auto-collapsed', collapsed);
     },
 
@@ -365,8 +385,11 @@ const app = {
         this.moduleCollapseGlyph.textContent = expanded ? '‹' : '›';
         this.moduleCollapseLabel.textContent = expanded ? '收起' : '展开';
         this.moduleCollapse.title = expanded ? '收起' : '展开';
-        this.moduleAuto.hidden = this.moduleAutoFollow;
+        this.moduleAuto.hidden = this.moduleAutoFollow || this.moduleNarrow;
         if (this.moduleAutoFollow) this._setRailCollapsed(false);
+        // 窄屏展开时才需要给主体留出底部空间
+        const mainView = document.getElementById('main-view');
+        if (mainView) mainView.classList.toggle('has-module-rail', this.moduleNarrow && expanded);
     },
 
     moduleList() {

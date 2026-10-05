@@ -445,7 +445,7 @@ button:hover { opacity: 0.9; }
 .module-rail.is-auto-collapsed:not(:hover) .module-item,
 .module-rail.is-auto-collapsed:not(:hover) .module-rail-btn { gap: 0; }
 
-/* 窄屏：转为底部标签栏，避开内容 */
+/* 窄屏：展开为底部标签栏；收起时整条隐藏，只留左下角一个圆形展开按钮 */
 @media (max-width: 900px) {
     .module-rail {
         left: 0;
@@ -464,11 +464,12 @@ button:hover { opacity: 0.9; }
         border-bottom: none;
         box-shadow: 0 -2px 14px rgba(0, 0, 0, .10);
         overflow-x: auto;
+        transition: transform .24s ease, opacity .24s ease, left .24s ease, width .24s ease;
     }
     .module-rail.is-expanded,
     .module-rail.is-auto-collapsed,
     .module-rail.is-auto-collapsed:hover { width: auto; }
-    .module-rail-foot { display: none; }
+    .module-rail.is-auto-collapsed { box-shadow: 0 -2px 14px rgba(0, 0, 0, .10); }
     .module-rail-list {
         flex-direction: row;
         gap: 6px;
@@ -487,7 +488,48 @@ button:hover { opacity: 0.9; }
         max-width: 100%;
         opacity: 1;
     }
-    #main-view { padding-bottom: 62px; }
+    /* 窄屏不需要滚动联动，隐藏「自动跟随」，只留收起按钮 */
+    .module-auto-btn { display: none; }
+    .module-rail-foot {
+        margin: 0 0 0 auto;
+        padding: 0 0 0 8px;
+        border-top: none;
+        border-left: 1px solid #f0f0f0;
+        flex-direction: row;
+        align-items: center;
+    }
+    .module-rail-btn {
+        padding: 6px 8px;
+        min-height: 0;
+    }
+    .module-rail-label { max-width: 100%; opacity: 1; }
+
+    /* 收起态：整条标签栏隐藏，变成左下角圆形展开按钮 */
+    .module-rail:not(.is-expanded) {
+        left: 16px;
+        right: auto;
+        bottom: 16px;
+        width: 52px;
+        height: 52px;
+        padding: 0;
+        gap: 0;
+        border: 1px solid var(--border);
+        border-radius: 50%;
+        box-shadow: 0 6px 20px rgba(0, 0, 0, .18);
+        overflow: hidden;
+        cursor: pointer;
+    }
+    .module-rail:not(.is-expanded) .module-rail-list,
+    .module-rail:not(.is-expanded) .module-rail-foot { display: none; }
+    .module-rail:not(.is-expanded)::before {
+        content: '☰';
+        font-size: 20px;
+        line-height: 1;
+        color: var(--text);
+    }
+    /* 面板隐藏时主体不需要留底部空间 */
+    #main-view { padding-bottom: 0; }
+    #main-view.has-module-rail { padding-bottom: 64px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
