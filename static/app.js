@@ -332,6 +332,7 @@ const app = {
         };
         this.moduleCollapse.onclick = (e) => {
             e.preventDefault();
+            e.stopPropagation();   // 必须阻断：否则冒泡到 rail 的展开逻辑会把状态改回去
             // 手动操作后不再跟随滚动，除非在右键菜单里重新开启自动跟随
             this.moduleAutoFollow = false;
             this.moduleExpanded = !this.moduleExpanded;
@@ -347,9 +348,17 @@ const app = {
         };
         this._bindModuleMenu();
 
-        // 滚动时收回，静止后自动展开（仅宽屏，窄屏面板本就默认收起）
+        // 滚动显隐：宽屏收成图标条，窄屏把圆形按钮藏起来，静止后都自动恢复
         window.addEventListener('scroll', () => {
-            if (!this.moduleAutoFollow || this.moduleNarrow) return;
+            if (this.moduleNarrow) {
+                // 窄屏只有收起态（圆形按钮）参与显隐，展开的标签栏不躲
+                if (this.moduleExpanded) return;
+                this._setScrollHidden(true);
+                clearTimeout(this.moduleScrollTimer);
+                this.moduleScrollTimer = setTimeout(() => this._setScrollHidden(false), 420);
+                return;
+            }
+            if (!this.moduleAutoFollow) return;
             this._setRailCollapsed(true);
             clearTimeout(this.moduleScrollTimer);
             this.moduleScrollTimer = setTimeout(() => {
@@ -418,6 +427,12 @@ const app = {
         this.moduleRail.classList.toggle('is-auto-collapsed', collapsed);
     },
 
+    /** 窄屏圆形按钮随滚动显隐。 */
+    _setScrollHidden(hidden) {
+        if (!this.moduleRail) return;
+        this.moduleRail.classList.toggle('is-scroll-hidden', hidden);
+    },
+
     /** 同步导航栏的展开状态与按钮文案。 */
     _syncRail() {
         if (!this.moduleRail) return;
@@ -427,6 +442,8 @@ const app = {
         this.moduleCollapseLabel.textContent = expanded ? '收起' : '展开';
         this.moduleCollapse.title = expanded ? '收起' : '展开';
         if (this.moduleAutoFollow) this._setRailCollapsed(false);
+        // 展开成标签栏时不保留隐藏态，否则底栏会凭空消失
+        if (!(this.moduleNarrow && !expanded)) this._setScrollHidden(false);
         // 窄屏展开时才需要给主体留出底部空间
         const mainView = document.getElementById('main-view');
         if (mainView) mainView.classList.toggle('has-module-rail', this.moduleNarrow && expanded);

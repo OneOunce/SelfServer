@@ -393,6 +393,16 @@ button:hover { opacity: 0.9; }
 }
 .module-item:hover,
 .module-rail-btn:hover { background: #f2f2f2; opacity: 1; }
+/* 点击后浏览器默认的黑色 focus 环会套在按钮上，很突兀；仅保留键盘可达的焦点样式 */
+.module-item:focus,
+.module-rail-btn:focus,
+.module-menu-item:focus { outline: none; }
+.module-item:focus-visible,
+.module-rail-btn:focus-visible,
+.module-menu-item:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: -2px;
+}
 .module-item.is-active {
     background: #e8f7ef;
     color: var(--primary);
@@ -579,23 +589,35 @@ button:hover { opacity: 0.9; }
         left: 16px;
         right: auto;
         bottom: 16px;
-        width: 52px;
-        height: 52px;
+        width: 54px;
+        height: 54px;
         padding: 0;
         gap: 0;
-        border: 1px solid var(--border);
+        /* 图标必须水平垂直都居中：伪元素默认靠 flex-start 起始，会贴到圆圈左边 */
+        justify-content: center;
+        align-items: center;
+        border: 1px solid rgba(0, 0, 0, .06);
         border-radius: 50%;
-        box-shadow: 0 6px 20px rgba(0, 0, 0, .18);
+        box-shadow: 0 4px 16px rgba(0, 0, 0, .14);
         overflow: hidden;
         cursor: pointer;
+        transition: opacity .22s ease, transform .22s ease, box-shadow .18s ease;
     }
+    .module-rail:not(.is-expanded):active { box-shadow: 0 2px 8px rgba(0, 0, 0, .12); }
     .module-rail:not(.is-expanded) .module-rail-list,
     .module-rail:not(.is-expanded) .module-rail-foot { display: none; }
     .module-rail:not(.is-expanded)::before {
         content: '☰';
-        font-size: 20px;
+        display: block;
+        font-size: 18px;
         line-height: 1;
         color: var(--text);
+    }
+    /* 上下滑动时隐藏，停止后由 JS 移除该类自动显示 */
+    .module-rail.is-scroll-hidden:not(.is-expanded) {
+        opacity: 0;
+        transform: translateY(18px) scale(.92);
+        pointer-events: none;
     }
     /* 面板隐藏时主体不需要留底部空间 */
     #main-view { padding-bottom: 0; }
