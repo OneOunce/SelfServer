@@ -197,6 +197,8 @@ def main():
             server.shutdown()
         except Exception:
             pass
+        # 必须整份还原：测试期间会往 allowedDirs 并集里追加测试目录，
+        # 若只做增量清理，测试目录会永久残留在用户的下载器白名单里
         if conf_backup is None:
             if MODULE_CONF.exists():
                 MODULE_CONF.unlink()
