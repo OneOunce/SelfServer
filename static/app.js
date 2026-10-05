@@ -314,7 +314,7 @@ const app = {
         this.moduleCollapse = document.getElementById('module-collapse');
         this.moduleCollapseGlyph = document.getElementById('module-collapse-glyph');
         this.moduleCollapseLabel = document.getElementById('module-collapse-label');
-        this.moduleAuto = document.getElementById('module-auto');
+        this.moduleMenu = document.getElementById('module-menu');
         if (!this.moduleRail || !this.moduleGrid) return;
 
         this.moduleAutoFollow = true;   // 是否跟随滚动自动收起/展开
@@ -328,18 +328,13 @@ const app = {
             if (!item) return;
             e.preventDefault();
             this.switchModule(item.dataset.module);
+            if (this.moduleNarrow) { this.moduleExpanded = false; this._syncRail(); }
         };
         this.moduleCollapse.onclick = (e) => {
             e.preventDefault();
-            // 手动操作后不再跟随滚动，除非点「自动跟随」恢复
+            // 手动操作后不再跟随滚动，除非在右键菜单里重新开启自动跟随
             this.moduleAutoFollow = false;
             this.moduleExpanded = !this.moduleExpanded;
-            this._syncRail();
-        };
-        this.moduleAuto.onclick = (e) => {
-            e.preventDefault();
-            this.moduleAutoFollow = true;
-            this.moduleExpanded = true;
             this._syncRail();
         };
         // 窄屏收起态下面板只剩一个圆形按钮，点它展开
@@ -350,6 +345,7 @@ const app = {
             this.moduleExpanded = true;
             this._syncRail();
         };
+        this._bindModuleMenu();
 
         // 滚动时收回，静止后自动展开（仅宽屏，窄屏面板本就默认收起）
         window.addEventListener('scroll', () => {
@@ -372,6 +368,51 @@ const app = {
         });
     },
 
+    /** 面板内右键菜单：接管原生右键，把「自动跟随」等开关收进菜单。 */
+    _bindModuleMenu() {
+        const menu = this.moduleMenu;
+        if (!menu || !this.moduleRail) return;
+        const check = document.getElementById('module-menu-check');
+        const check2 = document.getElementById('module-menu-collapse-check');
+        const text2 = document.getElementById('module-menu-collapse-text');
+
+        this.moduleRail.oncontextmenu = (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            check.textContent = this.moduleAutoFollow ? '✓' : '';
+            const expanded = this.moduleNarrow ? this.moduleExpanded : true;
+            check2.textContent = expanded ? '' : '✓';
+            text2.textContent = expanded ? '收起面板' : '展开面板';
+            menu.hidden = false;
+            // 贴边时向内收，避免菜单被视口裁掉
+            const rect = menu.getBoundingClientRect();
+            let left = e.clientX;
+            let top = e.clientY;
+            if (left + rect.width > window.innerWidth - 8) left = window.innerWidth - rect.width - 8;
+            if (top + rect.height > window.innerHeight - 8) top = e.clientY - rect.height;
+            menu.style.left = Math.max(8, left) + 'px';
+            menu.style.top = Math.max(8, top) + 'px';
+        };
+        // 菜单内部点击不触发「点外部关闭」
+        menu.onclick = (e) => e.stopPropagation();
+        document.getElementById('module-menu-auto').onclick = () => {
+            this.moduleAutoFollow = !this.moduleAutoFollow;
+            if (this.moduleAutoFollow) this.moduleExpanded = true;
+            this._setRailCollapsed(false);
+            this._syncRail();
+            menu.hidden = true;
+        };
+        document.getElementById('module-menu-collapse').onclick = () => {
+            this.moduleExpanded = !this.moduleExpanded;
+            this._syncRail();
+            menu.hidden = true;
+        };
+        document.addEventListener('click', () => { menu.hidden = true; });
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') menu.hidden = true;
+        });
+    },
+
     _setRailCollapsed(collapsed) {
         if (!this.moduleRail || this.moduleNarrow) return;
         this.moduleRail.classList.toggle('is-auto-collapsed', collapsed);
@@ -385,7 +426,6 @@ const app = {
         this.moduleCollapseGlyph.textContent = expanded ? '‹' : '›';
         this.moduleCollapseLabel.textContent = expanded ? '收起' : '展开';
         this.moduleCollapse.title = expanded ? '收起' : '展开';
-        this.moduleAuto.hidden = this.moduleAutoFollow || this.moduleNarrow;
         if (this.moduleAutoFollow) this._setRailCollapsed(false);
         // 窄屏展开时才需要给主体留出底部空间
         const mainView = document.getElementById('main-view');

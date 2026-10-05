@@ -76,16 +76,26 @@
             <nav id="module-rail" class="module-rail" aria-label="模块导航">
                 <div class="module-rail-list" id="module-grid"></div>
                 <div class="module-rail-foot">
-                    <button type="button" id="module-auto" class="module-rail-btn module-auto-btn" title="恢复自动跟随（滚动时收起）" hidden>
-                        <span class="module-rail-glyph">◉</span>
-                        <span class="module-rail-label">自动跟随</span>
-                    </button>
                     <button type="button" id="module-collapse" class="module-rail-btn module-collapse-btn" title="收起">
                         <span class="module-rail-glyph" id="module-collapse-glyph">‹</span>
                         <span class="module-rail-label" id="module-collapse-label">收起</span>
                     </button>
                 </div>
             </nav>
+
+            <!-- 面板内右键菜单。必须放在 nav 外：nav 带 transform 会成为 fixed 元素的
+                 包含块，菜单留在里面会被 overflow:hidden 裁掉 -->
+            <div id="module-menu" class="module-menu" hidden>
+                <button type="button" class="module-menu-item" id="module-menu-auto">
+                    <span class="module-menu-check" id="module-menu-check">✓</span>
+                    <span class="module-menu-text">自动跟随</span>
+                </button>
+                <div class="module-menu-sep"></div>
+                <button type="button" class="module-menu-item" id="module-menu-collapse">
+                    <span class="module-menu-check" id="module-menu-collapse-check">✓</span>
+                    <span class="module-menu-text" id="module-menu-collapse-text">收起面板</span>
+                </button>
+            </div>
         </div>
 
         <!-- Settings modal -->

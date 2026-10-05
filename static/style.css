@@ -408,7 +408,6 @@ button:hover { opacity: 0.9; }
     line-height: 1;
 }
 .module-rail-glyph { font-size: 15px; }
-.module-auto-btn .module-rail-glyph { color: var(--primary); }
 
 /* 文字用「宽度 + 透明度」过渡：面板宽度动画期间文字不会撑出面板 */
 .module-item-name,
@@ -439,7 +438,76 @@ button:hover { opacity: 0.9; }
 }
 .module-rail.is-auto-collapsed:hover { width: 164px; }
 
+/* 面板内右键菜单：承载自动跟随这类不常用开关 */
+.module-menu {
+    position: fixed;
+    z-index: 1500;
+    min-width: 148px;
+    padding: 6px 0;
+    background: #fff;
+    border: 1px solid #f0f0f0;
+    border-radius: 8px;
+    box-shadow: 0 6px 22px rgba(0, 0, 0, .16);
+    animation: module-menu-in .14s ease-out;
+}
+.module-menu[hidden] { display: none; }
+
+@keyframes module-menu-in {
+    from { opacity: 0; transform: translateY(-4px) scale(.98); }
+    to   { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.module-menu-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    margin: 0;
+    padding: 8px 16px;
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    color: var(--text);
+    font-size: 14px;
+    text-align: left;
+    cursor: pointer;
+    -webkit-user-select: none;
+    -moz-user-select: none;
+    -ms-user-select: none;
+    user-select: none;
+}
+.module-menu-item:hover { background: #f2f2f2; opacity: 1; }
+
+/* 勾选用 CSS 画，不依赖字体是否含 ✓ 字形 */
+.module-menu-check {
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
+    position: relative;
+}
+.module-menu-check:not(:empty)::before {
+    content: '';
+    position: absolute;
+    left: 4px;
+    top: 1px;
+    width: 4px;
+    height: 8px;
+    border: solid var(--primary);
+    border-width: 0 2px 2px 0;
+    transform: rotate(42deg);
+}
+.module-menu-sep {
+    height: 1px;
+    margin: 4px 0;
+    background: #f0f0f0;
+}
+
 /* 收起态不留文字间隙，图标条才真正紧凑（13 + 30 + 8 + 边框 = 52） */
+.module-rail:not(.is-expanded):not(:hover) .module-item,
+.module-rail:not(.is-expanded):not(:hover) .module-rail-btn,
+.module-rail.is-auto-collapsed:not(:hover) .module-item,
+.module-rail.is-auto-collapsed:not(:hover) .module-rail-btn { gap: 0; }
+
 .module-rail:not(.is-expanded):not(:hover) .module-item,
 .module-rail:not(.is-expanded):not(:hover) .module-rail-btn,
 .module-rail.is-auto-collapsed:not(:hover) .module-item,
@@ -488,8 +556,7 @@ button:hover { opacity: 0.9; }
         max-width: 100%;
         opacity: 1;
     }
-    /* 窄屏不需要滚动联动，隐藏「自动跟随」，只留收起按钮 */
-    .module-auto-btn { display: none; }
+    /* 窄屏不启用滚动联动，底部按钮组只留收起一项 */
     .module-rail-foot {
         margin: 0 0 0 auto;
         padding: 0 0 0 8px;
