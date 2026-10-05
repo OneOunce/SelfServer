@@ -49,34 +49,57 @@ class BookmarksManager {
             list.classList.remove('hidden');
         }
         if (this.bookmarkView === 'list') {
-            this.renderListView();
+            try {
+                this.renderListView();
+            } catch (err) {
+                this._renderError(list, err);
+            }
             return;
         }
         const container = tree;
         if (!container) return;
-        container.innerHTML = '';
-        const mainId = this.mainFolderId();
-        if (this.editingBookmarks) {
-            container.ondragover = (e) => { e.preventDefault(); };
-            container.ondrop = (e) => {
-                e.preventDefault();
-                const dragged = this.draggingBookmarkItem;
-                if (!dragged) return;
-                const idx = this.getDropIndexInContainer(e, container);
-                this.reorderBookmarkItems(mainId, dragged, idx);
-            };
-        } else {
-            container.ondragover = null;
-            container.ondrop = null;
-        }
-        const items = this.getMixedBookmarkItems(mainId);
-        items.forEach(item => {
-            if (item.type === 'folder') {
-                container.appendChild(this.renderFolder(item.data, 0));
+        try {
+            container.innerHTML = '';
+            const mainId = this.mainFolderId();
+            if (this.editingBookmarks) {
+                container.ondragover = (e) => { e.preventDefault(); };
+                container.ondrop = (e) => {
+                    e.preventDefault();
+                    const dragged = this.draggingBookmarkItem;
+                    if (!dragged) return;
+                    const idx = this.getDropIndexInContainer(e, container);
+                    this.reorderBookmarkItems(mainId, dragged, idx);
+                };
             } else {
-                container.appendChild(this.renderBookmarkItem(item.data, mainId));
+                container.ondragover = null;
+                container.ondrop = null;
             }
-        });
+            const items = this.getMixedBookmarkItems(mainId);
+            items.forEach(item => {
+                if (item.type === 'folder') {
+                    container.appendChild(this.renderFolder(item.data, 0));
+                } else {
+                    container.appendChild(this.renderBookmarkItem(item.data, mainId));
+                }
+            });
+        } catch (err) {
+            // 单个书签数据异常不该让整个切换看起来毫无反应
+            this._renderError(container, err);
+        }
+    }
+
+    /** 渲染失败时把原因显示出来，而不是静默留一片空白。 */
+    _renderError(container, err) {
+        console.error('[bookmarks] render failed:', err);
+        if (!container) return;
+        try {
+            container.innerHTML = '';
+            const box = document.createElement('div');
+            box.className = 'bookmark-render-error';
+            box.textContent = '书签渲染出错：' + (err && err.message ? err.message : err)
+                + '（详情见浏览器控制台）';
+            container.appendChild(box);
+        } catch (e) { /* 连提示都失败就算了 */ }
     }
 
     /** 取得切换按钮；HTML 若是旧版缓存则就地补一个，避免功能整体失效。 */
@@ -149,23 +172,28 @@ class BookmarksManager {
                 .sort((a, b) => (a.display_order !== undefined ? a.display_order : a.sort_order || 0)
                     - (b.display_order !== undefined ? b.display_order : b.sort_order || 0))
                 .forEach(folder => {
-                    const item = document.createElement('div');
-                    item.className = 'bookmark-nav-item' + (folder.id === this.listFolderId ? ' is-active' : '');
-                    item.style.paddingLeft = (10 + depth * 14) + 'px';
-                    item.innerHTML = `<span class="bookmark-nav-icon">📁</span>`
-                        + `<span class="bookmark-nav-name">${this.app.escapeHtml(folder.name)}</span>`;
-                    item.onclick = () => {
-                        this.listFolderId = folder.id;
-                        this.renderListView();
-                    };
-                    item.oncontextmenu = (e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        this.showFolderContextMenu(e, folder);
-                    };
-                    nav.appendChild(item);
+                    try {
+                        const item = document.createElement('div');
+                        item.className = 'bookmark-nav-item' + (folder.id === this.listFolderId ? ' is-active' : '');
+                        item.style.paddingLeft = (10 + depth * 14) + 'px';
+                        item.innerHTML = `<span class="bookmark-nav-icon">📁</span>`
+                            + `<span class="bookmark-nav-name">${this.app.escapeHtml(folder.name)}</span>`;
+                        item.onclick = () => {
+                            this.listFolderId = folder.id;
+                            this.renderListView();
+                        };
+                        item.oncontextmenu = (e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            this.showFolderContextMenu(e, folder);
+                        };
+                        nav.appendChild(item);
+                    } catch (err) {
+                        console.warn('[bookmarks] skip folder', folder && folder.id, err);
+                    }
                     buildNav(folder.id, depth + 1);
                 });
+
         };
 
         // 根节点代表主文件夹（顶层书签）
@@ -196,7 +224,13 @@ class BookmarksManager {
             return;
         }
 
-        bookmarks.forEach(b => panel.appendChild(this.renderListItem(b)));
+        bookmarks.forEach(b => {
+            try {
+                panel.appendChild(this.renderListItem(b));
+            } catch (err) {
+                console.warn('[bookmarks] skip bookmark', b && b.id, err);
+            }
+        });
     }
 
     /** 列表视图的单行书签，样式与标签墙不同但行为一致。 */

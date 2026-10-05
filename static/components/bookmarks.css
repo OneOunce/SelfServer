@@ -185,6 +185,15 @@
     color: var(--text-secondary);
 }
 
+.bookmark-render-error {
+    padding: 16px;
+    font-size: 13px;
+    color: #e64340;
+    background: #fff6f6;
+    border: 1px solid #ffd9d9;
+    border-radius: 8px;
+}
+
 @media (max-width: 600px) {
     .bookmarks-list { flex-direction: column; }
     .bookmark-folder-nav {
