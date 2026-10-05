@@ -367,8 +367,9 @@ button:hover { opacity: 0.9; }
        导致点击热区比面板宽、点到面板外侧空白也会触发，必须归零 */
     min-width: 0;
     margin: 0;
-    padding-left: 13px;
-    padding-right: 8px;
+    /* 左右内边距对称：折叠态图标盒中心 = 11 + 15 = 26，正好落在面板中线 */
+    padding-left: 11px;
+    padding-right: 11px;
     background: transparent;
     border: none;
     border-radius: 10px;
@@ -403,7 +404,9 @@ button:hover { opacity: 0.9; }
 .module-rail-glyph {
     width: 30px;
     flex-shrink: 0;
-    text-align: left;
+    /* 居中而非左对齐：emoji 字形自带边距本就看似居中，
+       而 ‹ 这类窄字符左对齐会明显偏左，两者对不齐 */
+    text-align: center;
     font-size: 17px;
     line-height: 1;
 }
