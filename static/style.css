@@ -339,71 +339,16 @@ button:hover { opacity: 0.9; }
 }
 .module-rail.is-expanded { width: 164px; }
 
-.module-rail-head {
-    padding: 4px 0 8px;
-    text-align: center;
-    border-bottom: 1px solid #f0f0f0;
-    margin-bottom: 6px;
-    flex-shrink: 0;
-}
-.module-rail-title {
-    font-size: 12px;
-    color: var(--text-secondary);
-    letter-spacing: 2px;
-    white-space: nowrap;
-}
-
 .module-rail-list {
     display: flex;
     flex-direction: column;
     gap: 4px;
     flex: 1;
     min-height: 0;
-    overflow: hidden;
 }
-
-.module-item {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    width: auto;
-    margin: 0;
-    padding: 9px 0 9px 12px;
-    min-height: 40px;
-    background: transparent;
-    border: none;
-    border-radius: 10px;
-    cursor: pointer;
-    text-align: left;
-    white-space: nowrap;
-    transition: background .15s ease-out, color .15s ease-out;
-}
-.module-item:hover { background: #f2f2f2; opacity: 1; }
-.module-item.is-active {
-    background: #e8f7ef;
-    color: var(--primary);
-    font-weight: 600;
-}
-.module-item-icon {
-    font-size: 17px;
-    line-height: 1;
-    width: 32px;
-    text-align: center;
-    flex-shrink: 0;
-}
-.module-item-name {
-    font-size: 14px;
-    color: var(--text);
-    opacity: 0;
-    transition: opacity .18s ease;
-}
-.module-item.is-active .module-item-name { color: var(--primary); }
-.module-rail.is-expanded .module-item-name,
-.module-rail:hover .module-item-name { opacity: 1; }
-
 .module-rail-foot {
     margin-top: 6px;
-    padding-top: 6px;
+    padding: 6px 0 0;
     border-top: 1px solid #f0f0f0;
     display: flex;
     flex-direction: column;
@@ -411,88 +356,94 @@ button:hover { opacity: 0.9; }
     flex-shrink: 0;
 }
 
+/* 图标与按钮的左内边距固定：展开、收起、悬停三种状态下图标位置完全一致 */
+.module-item,
 .module-rail-btn {
     display: flex;
     align-items: center;
     gap: 10px;
     width: auto;
+    /* flex item 默认 min-width:auto，会被 nowrap 文字撑到内容全宽，
+       导致点击热区比面板宽、点到面板外侧空白也会触发，必须归零 */
+    min-width: 0;
     margin: 0;
-    padding: 7px 0 7px 14px;
-    min-height: 34px;
+    padding-left: 13px;
+    padding-right: 8px;
     background: transparent;
     border: none;
-    border-radius: 8px;
-    color: var(--text-secondary);
+    border-radius: 10px;
     cursor: pointer;
+    text-align: left;
     white-space: nowrap;
+    overflow: hidden;
     transition: background .15s ease-out, color .15s ease-out;
 }
-.module-rail-btn:hover { background: #f2f2f2; color: var(--text); opacity: 1; }
+.module-item {
+    min-height: 42px;
+    padding-top: 9px;
+    padding-bottom: 9px;
+}
+.module-rail-btn {
+    min-height: 34px;
+    padding-top: 7px;
+    padding-bottom: 7px;
+    border-radius: 8px;
+    color: var(--text-secondary);
+}
+.module-item:hover,
+.module-rail-btn:hover { background: #f2f2f2; opacity: 1; }
+.module-item.is-active {
+    background: #e8f7ef;
+    color: var(--primary);
+    font-weight: 600;
+}
 .module-rail-btn[hidden] { display: none; }
+
+.module-item-icon,
 .module-rail-glyph {
-    width: 24px;
-    text-align: center;
-    font-size: 15px;
-    line-height: 1;
+    width: 30px;
     flex-shrink: 0;
+    text-align: left;
+    font-size: 17px;
+    line-height: 1;
 }
-.module-rail-label {
-    font-size: 12px;
-    opacity: 0;
-    transition: opacity .18s ease;
-}
-.module-rail.is-expanded .module-rail-label,
-.module-rail:hover .module-rail-label { opacity: 1; }
+.module-rail-glyph { font-size: 15px; }
 .module-auto-btn .module-rail-glyph { color: var(--primary); }
 
-/* 折叠时用图标提示，展开时显示文字 */
-.module-rail:not(.is-expanded) .module-item,
-.module-rail:not(.is-expanded) .module-rail-btn {
-    padding-left: 0;
-    justify-content: center;
+/* 文字用「宽度 + 透明度」过渡：面板宽度动画期间文字不会撑出面板 */
+.module-item-name,
+.module-rail-label {
+    max-width: 0;
+    opacity: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    font-size: 14px;
+    color: var(--text);
+    transition: max-width .2s ease, opacity .16s ease;
 }
-.module-rail:not(.is-expanded) .module-item-icon,
-.module-rail:not(.is-expanded) .module-rail-glyph { width: 100%; }
-/* 折叠态文字彻底不占位，否则会把图标挤偏 */
-.module-rail:not(.is-expanded):not(:hover) .module-item-name,
-.module-rail:not(.is-expanded):not(:hover) .module-rail-label,
-.module-rail:not(.is-expanded):not(:hover) .module-rail-title {
-    display: none;
-}
-.module-rail:not(.is-expanded):not(:hover) .module-rail-head,
-.module-rail:not(.is-expanded):not(:hover) .module-rail-foot {
-    padding-top: 0;
-    padding-bottom: 0;
-    margin: 0;
-    border: none;
+.module-rail-label { font-size: 12px; }
+
+.module-rail.is-expanded .module-item-name,
+.module-rail.is-expanded .module-rail-label,
+.module-rail.is-auto-collapsed:hover .module-item-name,
+.module-rail.is-auto-collapsed:hover .module-rail-label {
+    max-width: 96px;
+    opacity: 1;
 }
 
-/* 滚动时自动收起：仅保留图标条 */
+/* 滚动时自动收起：仅保留图标条，悬停可临时展开 */
 .module-rail.is-auto-collapsed {
-    width: 48px;
+    width: 52px;
     box-shadow: 0 4px 16px rgba(0, 0, 0, .08);
 }
-.module-rail.is-auto-collapsed .module-item,
-.module-rail.is-auto-collapsed .module-rail-btn {
-    padding-left: 0;
-    justify-content: center;
-}
-.module-rail.is-auto-collapsed .module-item-icon,
-.module-rail.is-auto-collapsed .module-rail-glyph { width: 100%; }
-.module-rail.is-auto-collapsed:not(:hover) .module-item-name,
-.module-rail.is-auto-collapsed:not(:hover) .module-rail-label,
-.module-rail.is-auto-collapsed:not(:hover) .module-rail-title { display: none; }
-.module-rail.is-auto-collapsed:not(:hover) .module-rail-head,
-.module-rail.is-auto-collapsed:not(:hover) .module-rail-foot {
-    padding-top: 0;
-    padding-bottom: 0;
-    margin: 0;
-    border: none;
-}
 .module-rail.is-auto-collapsed:hover { width: 164px; }
-.module-rail.is-auto-collapsed:hover .module-item-name,
-.module-rail.is-auto-collapsed:hover .module-rail-label { display: block; }
-.module-rail.is-auto-collapsed:hover .module-rail-title { display: inline; }
+
+/* 收起态不留文字间隙，图标条才真正紧凑（13 + 30 + 8 + 边框 = 52） */
+.module-rail:not(.is-expanded):not(:hover) .module-item,
+.module-rail:not(.is-expanded):not(:hover) .module-rail-btn,
+.module-rail.is-auto-collapsed:not(:hover) .module-item,
+.module-rail.is-auto-collapsed:not(:hover) .module-rail-btn { gap: 0; }
 
 /* 窄屏：转为底部标签栏，避开内容 */
 @media (max-width: 900px) {
@@ -514,8 +465,9 @@ button:hover { opacity: 0.9; }
         box-shadow: 0 -2px 14px rgba(0, 0, 0, .10);
         overflow-x: auto;
     }
-    .module-rail.is-expanded { width: auto; }
-    .module-rail-head,
+    .module-rail.is-expanded,
+    .module-rail.is-auto-collapsed,
+    .module-rail.is-auto-collapsed:hover { width: auto; }
     .module-rail-foot { display: none; }
     .module-rail-list {
         flex-direction: row;
@@ -527,11 +479,14 @@ button:hover { opacity: 0.9; }
         gap: 2px;
         padding: 6px 12px;
         min-height: 0;
+        overflow: visible;
     }
     .module-item-icon { width: auto; font-size: 19px; }
-    .module-item-name { font-size: 11px; opacity: 1; }
-    .module-rail.is-auto-collapsed { width: auto; }
-    .module-rail.is-auto-collapsed .module-item-name { opacity: 1; }
+    .module-item-name {
+        font-size: 11px;
+        max-width: 100%;
+        opacity: 1;
+    }
     #main-view { padding-bottom: 62px; }
 }
 
