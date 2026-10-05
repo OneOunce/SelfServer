@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>MHTML 查看 - 资源</title>
+    <link rel="icon" href="/static/favicon.ico">
+    <link rel="stylesheet" href="/static/everything/mhtml_viewer.css">
+</head>
+<body>
+    <!-- 外显元素（标题/返回链接）已隐藏，仅显示 MHT 内容本身
+    <div class="header">
+        <h1 id="file-name">MHTML 查看</h1>
+        <a href="javascript:history.back()">返回</a>
+    </div>
+    -->
+    <iframe id="mhtml-frame" sandbox="allow-same-origin allow-scripts"></iframe>
+    <div id="error" class="error hidden"></div>
+
+    <script src="everything.js"></script>
+    <script src="mhtml_viewer.js"></script>
+</body>
+</html>

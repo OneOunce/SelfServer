@@ -1,0 +1,375 @@
+<link rel="stylesheet" href="/static/components/editor.css">
+<template id="rich-editor-template">
+    <div class="rich-editor-core">
+        <div class="post-editor-toolbar" data-ref="toolbar">
+            <button type="button" class="editor-toolbar-btn" data-ref="btn-draft-backup" title="草稿备份">
+                <span class="toolbar-icon">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="12" cy="12" r="10"></circle>
+                        <polyline points="12 6 12 12 16 14"></polyline>
+                    </svg>
+                </span>
+                <span class="toolbar-label">草稿备份</span>
+            </button>
+            <button type="button" class="editor-toolbar-btn" data-command="undo" title="撤销">
+                <span class="toolbar-icon">
+                    <svg viewBox="0 0 24 24" width="18" height="18"><path d="M9 14L4 9l5-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 9h10a5 5 0 0 1 5 5v0" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+                </span>
+                <span class="toolbar-label">撤销</span>
+            </button>
+            <button type="button" class="editor-toolbar-btn" data-command="redo" title="重做">
+                <span class="toolbar-icon">
+                    <svg viewBox="0 0 24 24" width="18" height="18"><path d="M15 14l5-5-5-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M20 9H10a5 5 0 0 0-5 5v0" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+                </span>
+                <span class="toolbar-label">重做</span>
+            </button>
+            <button type="button" class="editor-toolbar-btn" data-command="removeFormatAll" title="清除">
+                <span class="toolbar-icon">
+                    <svg viewBox="0 0 24 24" width="18" height="18"><path d="M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M7 5h5l-2 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M17 12v7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+                </span>
+                <span class="toolbar-label">清除</span>
+            </button>
+            <button type="button" class="editor-toolbar-btn" data-ref="btn-clear-editor" title="清空">
+                <span class="toolbar-icon">
+                    <svg viewBox="0 0 24 24" width="18" height="18"><path d="M5 7h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M9 7V5h6v2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M7 7l1 13h8l1-13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </span>
+                <span class="toolbar-label">清空</span>
+            </button>
+            <div class="toolbar-dropdown">
+                <button type="button" class="editor-toolbar-btn dropdown-toggle" data-dropdown="fontFamily" title="字体">
+                    <span class="toolbar-icon">Z</span>
+                    <span class="toolbar-label">字体 ▾</span>
+                </button>
+                <div class="toolbar-dropdown-menu editor-dropdown-menu" data-menu="fontFamily" style="display:none">
+                    <button type="button" data-command="applyFontFamily" data-value="">默认</button>
+                    <button type="button" data-command="applyFontFamily" data-value="SimSun">宋体</button>
+                    <button type="button" data-command="applyFontFamily" data-value="SimHei">黑体</button>
+                    <button type="button" data-command="applyFontFamily" data-value="Microsoft YaHei">微软雅黑</button>
+                    <button type="button" data-command="applyFontFamily" data-value="KaiTi">楷体</button>
+                    <button type="button" data-command="applyFontFamily" data-value="FangSong">仿宋</button>
+                    <button type="button" data-command="applyFontFamily" data-value="FZ XiaoBiaoSong">方正小标宋</button>
+                    <button type="button" data-command="applyFontFamily" data-value="YouYuan">幼圆</button>
+                    <button type="button" data-command="applyFontFamily" data-value="NSimSun">新宋体</button>
+                    <button type="button" data-command="applyFontFamily" data-value="Arial">Arial</button>
+                    <button type="button" data-command="applyFontFamily" data-value="Georgia">Georgia</button>
+                    <button type="button" data-command="applyFontFamily" data-value="Times New Roman">Times New Roman</button>
+                    <button type="button" data-command="applyFontFamily" data-value="Verdana">Verdana</button>
+                    <button type="button" data-command="applyFontFamily" data-value="Courier New">Courier New</button>
+                </div>
+            </div>
+            <div class="toolbar-dropdown">
+                <button type="button" class="editor-toolbar-btn dropdown-toggle" data-dropdown="fontSize" title="字号">
+                    <span class="toolbar-icon">A</span>
+                    <span class="toolbar-label">字号 ▾</span>
+                </button>
+                <div class="toolbar-dropdown-menu editor-dropdown-menu" data-menu="fontSize" style="display:none">
+                    <button type="button" data-command="applyFontSize" data-value="10">10px</button>
+                    <button type="button" data-command="applyFontSize" data-value="11">11px</button>
+                    <button type="button" data-command="applyFontSize" data-value="12">12px</button>
+                    <button type="button" data-command="applyFontSize" data-value="13">13px</button>
+                    <button type="button" data-command="applyFontSize" data-value="14">14px</button>
+                    <button type="button" data-command="applyFontSize" data-value="15">15px</button>
+                    <button type="button" data-command="applyFontSize" data-value="16">16px</button>
+                    <button type="button" data-command="applyFontSize" data-value="17">17px</button>
+                    <button type="button" data-command="applyFontSize" data-value="18">18px</button>
+                    <button type="button" data-command="applyFontSize" data-value="20">20px</button>
+                    <button type="button" data-command="applyFontSize" data-value="22">22px</button>
+                    <button type="button" data-command="applyFontSize" data-value="24">24px</button>
+                    <button type="button" data-command="applyFontSize" data-value="26">26px</button>
+                    <button type="button" data-command="applyFontSize" data-value="28">28px</button>
+                    <button type="button" data-command="applyFontSize" data-value="30">30px</button>
+                    <button type="button" data-command="applyFontSize" data-value="32">32px</button>
+                    <button type="button" data-command="applyFontSize" data-value="36">36px</button>
+                    <button type="button" data-command="applyFontSize" data-value="40">40px</button>
+                    <button type="button" data-command="applyFontSize" data-value="48">48px</button>
+                    <button type="button" data-command="applyFontSize" data-value="56">56px</button>
+                    <button type="button" data-command="applyFontSize" data-value="64">64px</button>
+                    <button type="button" data-command="applyFontSize" data-value="72">72px</button>
+                </div>
+            </div>
+            <div class="toolbar-dropdown">
+                <button type="button" class="editor-toolbar-btn dropdown-toggle" data-dropdown="title" title="标题">
+                    <span class="toolbar-icon">
+                        <svg viewBox="0 0 24 24" width="18" height="18"><path d="M6 5v14M18 5v14M6 12h12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+                    </span>
+                    <span class="toolbar-label">标题 ▾</span>
+                </button>
+                <div class="toolbar-dropdown-menu editor-dropdown-menu" data-menu="title" style="display:none">
+                    <button type="button" data-command="formatBlock" data-value="H1">一级标题</button>
+                    <button type="button" data-command="formatBlock" data-value="H2">二级标题</button>
+                    <button type="button" data-command="formatBlock" data-value="P">正文</button>
+                </div>
+            </div>
+            <button type="button" class="editor-toolbar-btn" data-command="bold" title="加粗">
+                <span class="toolbar-icon">
+                    <svg viewBox="0 0 24 24" width="18" height="18"><path d="M6 5h7a4 4 0 0 1 0 8H6V5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M6 13h8a4 4 0 0 1 0 8H6v-8z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+                </span>
+                <span class="toolbar-label">加粗</span>
+            </button>
+            <button type="button" class="editor-toolbar-btn" data-command="strikeThrough" title="删除线">
+                <span class="toolbar-icon">
+                    <svg viewBox="0 0 24 24" width="18" height="18"><path d="M5 12h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M16 6.5C16 5 14.5 4 12.5 4H10c-1.7 0-3 1-3 2.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 17.5C8 19 9.5 20 11.5 20H14c1.7 0 3-1 3-2.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </span>
+                <span class="toolbar-label">删除线</span>
+            </button>
+            <button type="button" class="editor-toolbar-btn" data-command="italic" title="斜体">
+                <span class="toolbar-icon">
+                    <svg viewBox="0 0 24 24" width="18" height="18"><path d="M15 5h-2M11 19h2M13 5L11 19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </span>
+                <span class="toolbar-label">斜体</span>
+            </button>
+            <button type="button" class="editor-toolbar-btn" data-command="underline" title="下划线">
+                <span class="toolbar-icon">
+                    <svg viewBox="0 0 24 24" width="18" height="18"><path d="M6 4v7a6 6 0 0 0 12 0V4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M4 20h16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+                </span>
+                <span class="toolbar-label">下划</span>
+            </button>
+            <div class="toolbar-dropdown">
+                <button type="button" class="editor-toolbar-btn dropdown-toggle" data-dropdown="list" title="列表">
+                    <span class="toolbar-icon">
+                        <svg viewBox="0 0 24 24" width="18" height="18"><circle cx="6" cy="7" r="1.5" fill="currentColor"/><circle cx="6" cy="12" r="1.5" fill="currentColor"/><circle cx="6" cy="17" r="1.5" fill="currentColor"/><path d="M10 7h9M10 12h9M10 17h9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+                    </span>
+                    <span class="toolbar-label">列表 ▾</span>
+                </button>
+                <div class="toolbar-dropdown-menu editor-dropdown-menu list-dropdown-menu" data-menu="list" style="display:none">
+                    <div class="list-preset-grid">
+                        <button type="button" class="list-preset-item" data-list-type="bullet" title="圆点"><span class="list-preview">●</span></button>
+                        <button type="button" class="list-preset-item" data-list-type="circle" title="圆圈"><span class="list-preview">○</span></button>
+                        <button type="button" class="list-preset-item" data-list-type="square" title="方框"><span class="list-preview">■</span></button>
+                        <button type="button" class="list-preset-item" data-list-type="hollow-square" title="空心方框"><span class="list-preview">□</span></button>
+                        <button type="button" class="list-preset-item" data-list-type="cn-dot" title="汉字数字"><span class="list-preview">一、</span></button>
+                        <button type="button" class="list-preset-item" data-list-type="cn-paren" title="汉字括号数字"><span class="list-preview">（一）</span></button>
+                        <button type="button" class="list-preset-item" data-list-type="num-dot" title="数字"><span class="list-preview">1.</span></button>
+                        <button type="button" class="list-preset-item" data-list-type="num-paren-cn" title="括号数字"><span class="list-preview">（1）</span></button>
+                        <button type="button" class="list-preset-item" data-list-type="circled" title="圆圈数字"><span class="list-preview">①</span></button>
+                        <button type="button" class="list-preset-item" data-list-type="num-half-paren" title="半括号数字"><span class="list-preview">1）</span></button>
+                        <button type="button" class="list-preset-item" data-list-type="upper-alpha" title="大写字母"><span class="list-preview">A.</span></button>
+                        <button type="button" class="list-preset-item" data-list-type="lower-alpha" title="小写字母"><span class="list-preview">a.</span></button>
+                    </div>
+                </div>
+            </div>
+            <button type="button" class="editor-toolbar-btn" data-command="justifyLeft" title="左对齐">
+                <span class="toolbar-icon">
+                    <svg viewBox="0 0 24 24" width="18" height="18"><path d="M4 6h16M4 12h10M4 18h16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+                </span>
+                <span class="toolbar-label">左对齐</span>
+            </button>
+            <button type="button" class="editor-toolbar-btn" data-command="justifyCenter" title="居中对齐">
+                <span class="toolbar-icon">
+                    <svg viewBox="0 0 24 24" width="18" height="18"><path d="M4 6h16M6 12h12M4 18h16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+                </span>
+                <span class="toolbar-label">居中</span>
+            </button>
+            <button type="button" class="editor-toolbar-btn" data-command="justifyRight" title="右对齐">
+                <span class="toolbar-icon">
+                    <svg viewBox="0 0 24 24" width="18" height="18"><path d="M4 6h16M10 12h10M4 18h16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+                </span>
+                <span class="toolbar-label">右对齐</span>
+            </button>
+            <button type="button" class="editor-toolbar-btn" data-command="toggleQuote" title="引用">
+                <span class="toolbar-icon">
+                    <svg viewBox="0 0 24 24" width="18" height="18"><path d="M7 10h4v6H7v-3a3 3 0 0 1 3-3v0" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M14 10h4v6h-4v-3a3 3 0 0 1 3-3v0" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </span>
+                <span class="toolbar-label">引用</span>
+            </button>
+            <button type="button" class="editor-toolbar-btn" data-command="insertHorizontalRule" title="水平分割线">
+                <span class="toolbar-icon">
+                    <svg viewBox="0 0 24 24" width="18" height="18"><path d="M4 12h16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+                </span>
+                <span class="toolbar-label">分割</span>
+            </button>
+            <button type="button" class="editor-toolbar-btn" data-command="toggleCode" title="代码块">
+                <span class="toolbar-icon">
+                    <svg viewBox="0 0 24 24" width="18" height="18"><path d="M8 8l-4 4 4 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M16 8l4 4-4 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M10 20l4-16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+                </span>
+                <span class="toolbar-label">代码</span>
+            </button>
+            <button type="button" class="editor-toolbar-btn" data-command="insertAnnotation" title="注释">
+                <span class="toolbar-icon">
+                    <svg viewBox="0 0 24 24" width="18" height="18"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </span>
+                <span class="toolbar-label">注释</span>
+            </button>
+            <div class="toolbar-dropdown">
+                <button type="button" class="editor-toolbar-btn dropdown-toggle" data-dropdown="attachment" title="附件">
+                    <span class="toolbar-icon">
+                        <svg viewBox="0 0 24 24" width="18" height="18"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                    </span>
+                    <span class="toolbar-label">附件 ▾</span>
+                </button>
+                <div class="toolbar-dropdown-menu editor-dropdown-menu" data-menu="attachment" style="display:none">
+                    <button type="button" data-attach-type="image">图片</button>
+                    <button type="button" data-attach-type="video">视频</button>
+                    <button type="button" data-attach-type="file">文件</button>
+                </div>
+            </div>
+            <button type="button" class="editor-toolbar-btn" data-ref="btn-insert-image" title="插入图片">
+                <span class="toolbar-icon">
+                    <svg viewBox="0 0 24 24" width="18" height="18"><rect x="3" y="3" width="18" height="18" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M3 16l5-5 4 4 6-6 3 3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="8" cy="8" r="1.5" fill="currentColor"/></svg>
+                </span>
+                <span class="toolbar-label">图片</span>
+            </button>
+            <button type="button" class="editor-toolbar-btn" data-ref="btn-insert-video" title="插入视频">
+                <span class="toolbar-icon">
+                    <svg viewBox="0 0 24 24" width="18" height="18"><rect x="2" y="6" width="20" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M10 10l5 2-5 2V10z" fill="currentColor"/></svg>
+                </span>
+                <span class="toolbar-label">视频</span>
+            </button>
+            <button type="button" class="editor-toolbar-btn" data-command="createLink" title="插入链接">
+                <span class="toolbar-icon">
+                    <svg viewBox="0 0 24 24" width="18" height="18"><path d="M10 13a5 5 0 0 0 7.07.07l3.54-3.54a5 5 0 0 0-7.07-7.07l-1.76 1.77" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M14 11a5 5 0 0 0-7.07-.07l-3.54 3.54a5 5 0 0 0 7.07 7.07l1.76-1.77" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+                </span>
+                <span class="toolbar-label">链接</span>
+            </button>
+            <div class="toolbar-dropdown">
+                <button type="button" class="editor-toolbar-btn dropdown-toggle" data-dropdown="emoji" title="表情">
+                    <span class="toolbar-icon">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <circle cx="12" cy="12" r="10"></circle>
+                            <path d="M8 14s1.5 2 4 2 4-2 4-2"></path>
+                            <line x1="9" y1="9" x2="9.01" y2="9"></line>
+                            <line x1="15" y1="9" x2="15.01" y2="9"></line>
+                        </svg>
+                    </span>
+                    <span class="toolbar-label">表情 ▾</span>
+                </button>
+                <div class="toolbar-dropdown-menu editor-dropdown-menu emoji-dropdown-menu" data-menu="emoji" style="display:none">
+                    <div class="emoji-grid">
+                        <button type="button" class="emoji-item">😀</button>
+                        <button type="button" class="emoji-item">😃</button>
+                        <button type="button" class="emoji-item">😄</button>
+                        <button type="button" class="emoji-item">😁</button>
+                        <button type="button" class="emoji-item">😆</button>
+                        <button type="button" class="emoji-item">😅</button>
+                        <button type="button" class="emoji-item">😂</button>
+                        <button type="button" class="emoji-item">🤣</button>
+                        <button type="button" class="emoji-item">😊</button>
+                        <button type="button" class="emoji-item">😇</button>
+                        <button type="button" class="emoji-item">🙂</button>
+                        <button type="button" class="emoji-item">🙃</button>
+                        <button type="button" class="emoji-item">😉</button>
+                        <button type="button" class="emoji-item">😌</button>
+                        <button type="button" class="emoji-item">😍</button>
+                        <button type="button" class="emoji-item">😘</button>
+                        <button type="button" class="emoji-item">😗</button>
+                        <button type="button" class="emoji-item">😙</button>
+                        <button type="button" class="emoji-item">😚</button>
+                        <button type="button" class="emoji-item">😋</button>
+                        <button type="button" class="emoji-item">😛</button>
+                        <button type="button" class="emoji-item">😝</button>
+                        <button type="button" class="emoji-item">😜</button>
+                        <button type="button" class="emoji-item">🤪</button>
+                        <button type="button" class="emoji-item">🤨</button>
+                        <button type="button" class="emoji-item">🧐</button>
+                        <button type="button" class="emoji-item">🤓</button>
+                        <button type="button" class="emoji-item">😎</button>
+                        <button type="button" class="emoji-item">🤩</button>
+                        <button type="button" class="emoji-item">🥳</button>
+                        <button type="button" class="emoji-item">😏</button>
+                        <button type="button" class="emoji-item">😒</button>
+                        <button type="button" class="emoji-item">😞</button>
+                        <button type="button" class="emoji-item">😔</button>
+                        <button type="button" class="emoji-item">😟</button>
+                    </div>
+                </div>
+            </div>
+            <button type="button" class="editor-toolbar-btn" data-ref="btn-toggle-source" title="切换 HTML 源码/可视化">
+                <span class="toolbar-icon">
+                    <svg viewBox="0 0 24 24" width="18" height="18"><path d="M8 8l-4 4 4 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M16 8l4 4-4 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </span>
+                <span class="toolbar-label">HTML</span>
+            </button>
+        </div>
+
+        <div class="modal annotation-modal hidden" data-ref="annotation-modal">
+            <div class="modal-content card">
+                <div class="modal-header">
+                    <h2>插入注释</h2>
+                    <button type="button" class="modal-close" data-ref="btn-close-annotation">×</button>
+                </div>
+                <div class="annotation-form-row">
+                    <select data-ref="annotation-type">
+                        <option value="new">新注释</option>
+                    </select>
+                    <input type="text" data-ref="annotation-text" placeholder="输入注释文本">
+                </div>
+                <input type="text" data-ref="annotation-link" placeholder="输入链接地址（可选）">
+                <div class="form-actions">
+                    <button type="button" class="btn-secondary" data-ref="btn-cancel-annotation">取消</button>
+                    <button type="button" data-ref="btn-insert-annotation">插入</button>
+                </div>
+            </div>
+        </div>
+
+        <div class="post-content-editor" contenteditable="true" data-ref="content" placeholder="分享点什么..."></div>
+        <input type="file" class="hidden" data-ref="file-input" multiple>
+        <textarea class="post-source hidden" data-ref="source" placeholder="在此编辑 HTML 源码..."></textarea>
+        <div class="editor-resize-handle" data-ref="resize-handle" title="拖动调整高度，双击恢复按内容自适应">
+            <span class="editor-resize-grip"></span>
+        </div>
+
+        <div class="context-menu media-context-menu hidden" data-ref="media-context-menu">
+            <div class="context-menu-item has-submenu" data-action="wrap">
+                <span>环绕</span>
+                <div class="context-submenu">
+                    <div class="context-menu-item" data-action="wrap" data-value="left">默认环绕</div>
+                    <div class="context-menu-item" data-action="wrap" data-value="block">独占一行</div>
+                    <div class="context-menu-item" data-action="wrap" data-value="inline">行内排列</div>
+                    <div class="context-menu-item" data-action="wrap" data-value="left">左环绕</div>
+                    <div class="context-menu-item" data-action="wrap" data-value="right">右环绕</div>
+                    <div class="context-menu-item" data-action="wrap" data-value="center">居中</div>
+                </div>
+            </div>
+            <div class="context-menu-item has-submenu" data-action="crop">
+                <span>裁剪</span>
+                <div class="context-submenu">
+                    <div class="context-menu-item" data-action="crop" data-value="">原图显示</div>
+                    <div class="context-menu-item" data-action="crop" data-value="1/1">1:1</div>
+                    <div class="context-menu-item" data-action="crop" data-value="4/3">4:3</div>
+                    <div class="context-menu-item" data-action="crop" data-value="3/4">3:4</div>
+                    <div class="context-menu-item" data-action="crop" data-value="16/9">16:9</div>
+                    <div class="context-menu-item" data-action="crop" data-value="9/16">9:16</div>
+                </div>
+            </div>
+            <div class="context-menu-item has-submenu" data-action="format">
+                <span>格式</span>
+                <div class="context-submenu">
+                    <div class="context-menu-item" data-action="format" data-value="">原比例</div>
+                    <div class="context-menu-item" data-action="format" data-value="4/3">4:3</div>
+                    <div class="context-menu-item" data-action="format" data-value="3/4">3:4</div>
+                    <div class="context-menu-item" data-action="format" data-value="1/1">1:1</div>
+                    <div class="context-menu-item" data-action="format" data-value="16/9">16:9</div>
+                    <div class="context-menu-item" data-action="format" data-value="9/16">9:16</div>
+                </div>
+            </div>
+            <div class="context-menu-item" data-action="delete">删除</div>
+        </div>
+    </div>
+</template>
+
+<section class="post-form card" id="post-editor-section">
+    <div class="post-editor-header section-header">
+        <span class="post-editor-title section-title">编辑</span>
+        <div class="editor-datetime-row">
+            <div class="editor-datetime-field">
+                <label for="post-created-at">发布时间</label>
+                <input type="datetime-local" id="post-created-at" step="1">
+            </div>
+            <div class="editor-datetime-field">
+                <label for="post-updated-at">更新时间</label>
+                <input type="datetime-local" id="post-updated-at" step="1">
+            </div>
+        </div>
+        <button type="button" id="btn-toggle-editor" class="btn-toggle-editor">收起</button>
+    </div>
+    <div id="post-editor-body" class="post-editor-body" data-ref="rich-editor-mount"></div>
+    <div class="post-form-meta post-column-selector">
+        <label for="post-column-id">发布到专栏</label>
+        <select id="post-column-id"></select>
+    </div>
+    <div class="post-actions">
+        <button id="btn-publish">发布</button>
+    </div>
+    <div id="post-preview" class="file-preview"></div>
+</section>
+<script src="/static/components/editor.js"></script>

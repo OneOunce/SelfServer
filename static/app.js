@@ -50,6 +50,8 @@ const app = {
         this.postsManager = new PostsManager(this);
         this.postsManager.init();
         this.resourcesManager = new ResourcesManager(this);
+        this.currentModule = 'moments';
+        this.bindModulePicker();
         this.bindAuth();
         this.bindGuestLogin();
         this.bindMain();
@@ -98,6 +100,7 @@ const app = {
             this.loadComponent('search-component', '/static/components/search.html'),
             this.loadComponent('bookmarks-component', '/static/components/bookmarks.html'),
             this.loadComponent('resources-component', '/static/components/resources.html'),
+            this.loadComponent('video-component', '/static/components/video.html'),
             this.loadComponent('editor-component', '/static/components/editor.html'),
             this.loadComponent('posts-component', '/static/components/posts.html'),
         ]);
@@ -150,6 +153,16 @@ const app = {
         this.bookmarksManager.load();
         this.resourcesManager.render();
         this.postsManager.load();
+        this.restoreModule();
+    },
+
+    /** 恢复上次停留的模块；游客与失效记录回落到「动态」。 */
+    restoreModule() {
+        let saved = 'moments';
+        try { saved = localStorage.getItem('selfserver.module') || 'moments'; } catch (e) { /* 隐私模式下忽略 */ }
+        const allowed = this.moduleList().some(m => m.id === saved);
+        this.currentModule = '__init__';
+        this.switchModule(allowed ? saved : 'moments');
     },
 
     normalizeImageUrl(path) {
@@ -294,11 +307,94 @@ const app = {
     },
 
 
+    moduleList() {
+        // 游客只有只读权限，不显示会产生写操作的模块
+        const guest = !!(this.user && this.user.is_guest);
+        const list = [
+            { id: 'moments', name: '动态', icon: '📝', views: ['editor-component', 'posts-component'] },
+            { id: 'bookmarks', name: '书签', icon: '🔖', views: ['bookmarks-component'] },
+            { id: 'resources', name: '资源', icon: '🗂', views: ['resources-component'] },
+            { id: 'video', name: '下载视频', icon: '⬇️', views: ['video-component'], hidden: guest },
+        ];
+        return list.filter(m => !m.hidden);
+    },
+
+    bindModulePicker() {
+        this.moduleTrigger = document.getElementById('module-trigger');
+        this.modulePanel = document.getElementById('module-panel');
+        this.moduleGrid = document.getElementById('module-grid');
+        if (!this.moduleTrigger || !this.modulePanel || !this.moduleGrid) return;
+
+        this.moduleTrigger.onclick = (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            this.toggleModulePanel();
+        };
+        this.moduleGrid.onclick = (e) => {
+            const item = e.target.closest('.module-item');
+            if (!item) return;
+            e.preventDefault();
+            e.stopPropagation();
+            this.switchModule(item.dataset.module);
+            this.toggleModulePanel(false);
+        };
+        document.addEventListener('click', (e) => {
+            if (this.modulePanel.hidden) return;
+            if (e.target.closest('.module-picker')) return;
+            this.toggleModulePanel(false);
+        });
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape' && !this.modulePanel.hidden) this.toggleModulePanel(false);
+        });
+    },
+
+    toggleModulePanel(force) {
+        const show = force === undefined ? this.modulePanel.hidden : force;
+        this.modulePanel.hidden = !show;
+        this.moduleTrigger.setAttribute('aria-expanded', show ? 'true' : 'false');
+        this.moduleTrigger.classList.toggle('is-open', show);
+    },
+
+    renderModuleGrid() {
+        if (!this.moduleGrid) return;
+        this.moduleGrid.innerHTML = this.moduleList().map(m => (
+            '<button type="button" class="module-item' + (m.id === this.currentModule ? ' is-active' : '')
+            + '" data-module="' + m.id + '">'
+            + '<span class="module-item-icon">' + m.icon + '</span>'
+            + '<span class="module-item-name">' + m.name + '</span>'
+            + '</button>'
+        )).join('');
+    },
+
+    switchModule(id) {
+        const target = this.moduleList().find(m => m.id === id) || this.moduleList()[0];
+        if (!target) return;
+        const previous = this.currentModule;
+        if (previous === target.id) return;
+        this.currentModule = target.id;
+
+        const active = new Set(target.views);
+        document.querySelectorAll('.module-view').forEach(el => {
+            el.hidden = !active.has(el.id);
+        });
+
+        const icon = document.getElementById('module-trigger-icon');
+        const name = document.getElementById('module-trigger-name');
+        if (icon) icon.textContent = target.icon;
+        if (name) name.textContent = target.name;
+
+        // 后台模块停掉轮询与内嵌页面，前台模块才恢复
+        if (window.VideoModule) {
+            if (previous === 'video') window.VideoModule.deactivate();
+            if (target.id === 'video') window.VideoModule.activate();
+        }
+        try { localStorage.setItem('selfserver.module', target.id); } catch (e) { /* 隐私模式下忽略 */ }
+        this.renderModuleGrid();
+    },
+
     bindMain() {
         const menuAdmin = document.getElementById('menu-admin');
         if (menuAdmin) menuAdmin.onclick = (e) => { e.preventDefault(); e.stopPropagation(); window.open('/admin/', '_blank'); };
-        const menuVideo = document.getElementById('menu-video');
-        if (menuVideo) menuVideo.onclick = (e) => { e.preventDefault(); e.stopPropagation(); window.open('/video/', '_blank'); };
         document.getElementById('menu-settings').onclick = (e) => { e.preventDefault(); e.stopPropagation(); this.openSettings(); };
         document.getElementById('menu-clear-cache').onclick = (e) => { e.preventDefault(); e.stopPropagation(); this.clearCache(); };
         document.getElementById('menu-backup').onclick = (e) => { e.preventDefault(); e.stopPropagation(); this.backupUserData(); };

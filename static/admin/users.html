@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>用户管理 - 我的书页</title>
+    <link rel="icon" href="/static/favicon.ico">
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <div class="admin-container">
+        <nav id="admin-nav" class="admin-nav"></nav>
+
+        <div class="admin-body">
+            <h1 class="admin-title">用户管理</h1>
+
+            <div class="admin-toolbar">
+                <input type="text" id="user-search" placeholder="搜索 UID 或用户名...">
+                <span id="user-count" class="admin-count"></span>
+            </div>
+
+            <div class="admin-table-wrap">
+                <table class="admin-table">
+                    <thead>
+                        <tr>
+                            <th>用户</th>
+                            <th>UID</th>
+                            <th>管理员</th>
+                            <th>书签</th>
+                            <th>动态</th>
+                            <th>注册时间</th>
+                            <th>操作</th>
+                        </tr>
+                    </thead>
+                    <tbody id="users-body"></tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <div id="reset-modal" class="modal hidden">
+        <div class="modal-content card">
+            <div class="modal-header">
+                <h2>重置密码</h2>
+                <button type="button" id="btn-close-reset" class="modal-close">×</button>
+            </div>
+            <input type="hidden" id="reset-uid">
+            <label>新密码</label>
+            <input type="password" id="reset-password" minlength="6" placeholder="至少 6 位">
+            <div class="form-actions">
+                <button type="button" id="btn-cancel-reset">取消</button>
+                <button type="button" id="btn-confirm-reset">确认</button>
+            </div>
+        </div>
+    </div>
+
+    <script src="admin.js"></script>
+    <script>
+        let allUsers = [];
+
+        async function init() {
+            if (!await checkAdmin()) return;
+            renderAdminNav();
+            setNavActive('nav-users');
+            await loadUsers();
+            bindEvents();
+        }
+
+        async function loadUsers() {
+            const data = await AAPI.get('/admin/api/users');
+            if (!data.success) return;
+            allUsers = data.users || [];
+            renderUsers(allUsers);
+        }
+
+        function renderUsers(users) {
+            const tbody = document.getElementById('users-body');
+            document.getElementById('user-count').textContent = `共 ${users.length} 人`;
+            if (users.length === 0) {
+                tbody.innerHTML = '<tr><td colspan="7" class="admin-table-empty">无匹配用户</td></tr>';
+                return;
+            }
+            tbody.innerHTML = users.map(u => {
+                const avatar = u.avatar ? `<img class="admin-avatar" src="${escapeHtml(u.avatar)}" alt="">` : `<div class="admin-avatar-fallback">${escapeHtml((u.username || '?').charAt(0))}</div>`;
+                return `
+                    <tr>
+                        <td>
+                            <div class="admin-user-cell">
+                                ${avatar}
+                                <span>${escapeHtml(u.username || '')}</span>
+                            </div>
+                        </td>
+                        <td>${escapeHtml(u.uid)}</td>
+                        <td>${u.is_admin ? '是' : '否'}</td>
+                        <td>${u.bookmarks_count}</td>
+                        <td>${u.posts_count}</td>
+                        <td>${formatTime(u.created_at)}</td>
+                        <td>
+                            <div class="admin-row-actions">
+                                <a class="admin-link" href="user_detail.html?uid=${encodeURIComponent(u.uid)}">详情</a>
+                                <button class="admin-link" onclick="openReset('${escapeHtml(u.uid)}')">重置密码</button>
+                                ${u.is_admin ? '' : `<button class="admin-link danger" onclick="deleteUser('${escapeHtml(u.uid)}')">删除</button>`}
+                            </div>
+                        </td>
+                    </tr>
+                `;
+            }).join('');
+        }
+
+        function bindEvents() {
+            const input = document.getElementById('user-search');
+            input.addEventListener('input', () => {
+                const q = input.value.trim().toLowerCase();
+                if (!q) {
+                    renderUsers(allUsers);
+                    return;
+                }
+                renderUsers(allUsers.filter(u => (u.uid || '').toLowerCase().includes(q) || (u.username || '').toLowerCase().includes(q)));
+            });
+
+            document.getElementById('btn-close-reset').onclick = closeReset;
+            document.getElementById('btn-cancel-reset').onclick = closeReset;
+            document.getElementById('btn-confirm-reset').onclick = confirmReset;
+        }
+
+        function openReset(uid) {
+            document.getElementById('reset-uid').value = uid;
+            document.getElementById('reset-password').value = '';
+            document.getElementById('reset-modal').classList.remove('hidden');
+        }
+
+        function closeReset() {
+            document.getElementById('reset-modal').classList.add('hidden');
+        }
+
+        async function confirmReset() {
+            const uid = document.getElementById('reset-uid').value;
+            const password = document.getElementById('reset-password').value;
+            if (!password || password.length < 6) {
+                alert('密码至少 6 位');
+                return;
+            }
+            const data = await AAPI.put(`/admin/api/users/${encodeURIComponent(uid)}/password`, { password });
+            if (data.success) {
+                alert('密码已重置');
+                closeReset();
+            } else {
+                alert(data.error || '重置失败');
+            }
+        }
+
+        async function deleteUser(uid) {
+            const data = await AAPI.del(`/admin/api/users/${encodeURIComponent(uid)}`);
+            if (data.success) {
+                await loadUsers();
+            } else {
+                alert(data.error || '删除失败');
+            }
+        }
+
+        init();
+    </script>
+</body>
+</html>

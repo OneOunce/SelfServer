@@ -1,0 +1,43 @@
+<link rel="stylesheet" href="/static/components/posts.css?v=3">
+
+<section class="posts-section card">
+    <div class="post-section-header section-header">
+        <h2 class="section-title">书页</h2>
+        <div class="post-load-modes">
+            <button type="button" class="load-mode-btn active" data-mode="page">分页</button>
+            <button type="button" class="load-mode-btn" data-mode="click">点击</button>
+            <button type="button" class="load-mode-btn" data-mode="auto">自动</button>
+        </div>
+    </div>
+    <div id="post-columns-tabs" class="post-columns-tabs">
+        <span class="post-columns-label">专栏</span>
+        <div id="post-columns-list" class="post-columns-list"></div>
+        <button type="button" id="btn-add-column" class="btn-add-column" title="新建专栏">+</button>
+    </div>
+</section>
+
+<section id="posts-feed" class="posts-feed">
+    <div id="posts-empty-state" class="posts-empty-state" style="display:none;">
+        <div class="posts-empty-box">
+            <span class="posts-empty-icon">🏜️</span>
+            <p class="posts-empty-text">暂时还是书页的荒漠呢~</p>
+        </div>
+    </div>
+</section>
+<div id="posts-load-controls" class="posts-load-controls"></div>
+
+<!-- Post handle context menu -->
+<div id="post-handle-context-menu" class="context-menu hidden">
+    <div class="context-menu-item" data-action="pin-none">固定当前位置</div>
+    <div class="context-menu-item" data-action="pin-top">置顶</div>
+    <div class="context-menu-item" data-action="pin-bottom">置底</div>
+    <div class="context-menu-item" data-action="unpin">取消固定</div>
+</div>
+
+<!-- Column context menu -->
+<div id="column-context-menu" class="context-menu hidden">
+    <div class="context-menu-item" data-action="rename">重命名</div>
+    <div class="context-menu-item" data-action="delete">删除</div>
+</div>
+
+<script src="/static/components/posts.js?v=5"></script>

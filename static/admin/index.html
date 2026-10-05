@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>后台管理 - 我的书页</title>
+    <link rel="icon" href="/static/favicon.ico">
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <div class="admin-container">
+        <nav id="admin-nav" class="admin-nav"></nav>
+
+        <div class="admin-body">
+            <h1 class="admin-title">后台管理总览</h1>
+
+            <div class="stat-cards" id="stat-cards">
+                <div class="stat-card"><div class="stat-value" id="stat-users">-</div><div class="stat-label">用户</div></div>
+                <div class="stat-card"><div class="stat-value" id="stat-posts">-</div><div class="stat-label">动态</div></div>
+                <div class="stat-card"><div class="stat-value" id="stat-bookmarks">-</div><div class="stat-label">书签</div></div>
+                <div class="stat-card"><div class="stat-value" id="stat-db-size">-</div><div class="stat-label">数据库大小</div></div>
+                <div class="stat-card"><div class="stat-value" id="stat-uptime">-</div><div class="stat-label">运行时间</div></div>
+                <div class="stat-card"><div class="stat-value" id="stat-mounts">-</div><div class="stat-label">全局挂载点</div></div>
+            </div>
+
+            <div class="admin-section">
+                <h2>快捷入口</h2>
+                <div class="admin-actions">
+                    <a class="admin-btn" href="/everything/index.html" target="_blank">打开资源页</a>
+                    <a class="admin-btn" href="users.html">用户管理</a>
+                    <a class="admin-btn" href="database.html">数据库管理</a>
+                </div>
+            </div>
+
+            <div class="admin-section">
+                <h2>全局挂载点</h2>
+                <div id="global-mounts-list" class="admin-mount-list">加载中...</div>
+            </div>
+        </div>
+    </div>
+
+    <script src="admin.js"></script>
+    <script>
+        async function init() {
+            if (!await checkAdmin()) return;
+            renderAdminNav();
+            setNavActive('nav-overview');
+            await loadStats();
+        }
+
+        async function loadStats() {
+            const data = await AAPI.get('/admin/api/stats');
+            if (!data.success) return;
+            const s = data.stats;
+            document.getElementById('stat-users').textContent = s.user_count;
+            document.getElementById('stat-posts').textContent = s.post_count;
+            document.getElementById('stat-bookmarks').textContent = s.bookmark_count;
+            document.getElementById('stat-db-size').textContent = formatBytes(s.db_size_bytes);
+            document.getElementById('stat-uptime').textContent = formatUptime(s.uptime_seconds);
+            document.getElementById('stat-mounts').textContent = s.global_mount_count || 0;
+
+            const list = document.getElementById('global-mounts-list');
+            const mounts = s.global_mount_points || {};
+            const entries = Object.entries(mounts);
+            if (entries.length === 0) {
+                list.innerHTML = '<div class="admin-empty">暂无全局挂载点，请通过服务端 GUI 配置。</div>';
+            } else {
+                list.innerHTML = entries.map(([name, path]) => `
+                    <div class="admin-mount-item">
+                        <span class="admin-mount-name">${escapeHtml(name)}</span>
+                        <span class="admin-mount-path">${escapeHtml(path)}</span>
+                    </div>
+                `).join('');
+            }
+        }
+
+        init();
+    </script>
+</body>
+</html>

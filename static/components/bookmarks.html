@@ -1,0 +1,128 @@
+<link rel="stylesheet" href="/static/components/bookmarks.css">
+<script src="/static/components/bookmarks.js"></script>
+
+<section class="bookmarks-card card">
+    <div class="bookmarks-toolbar section-header">
+        <span class="bookmarks-title section-title">书签</span>
+        <span class="bookmarks-collapse-toggle" title="点击收起/展开全部书签">▾</span>
+        <div class="bookmarks-actions">
+            <div class="bookmark-import-dropdown">
+                <button id="btn-import-bookmarks">O 导入 ▾</button>
+                <div id="bookmark-import-menu" class="bookmark-import-menu hidden">
+                    <div class="import-menu-item" data-action="one-click">一键导入</div>
+                    <div class="import-menu-item" data-action="html">HTML 导入</div>
+                </div>
+            </div>
+            <button id="btn-edit-bookmarks">= 排序</button>
+            <button id="btn-add-folder">+ 文件夹</button>
+            <button id="btn-add-bookmark">+ 书签</button>
+        </div>
+    </div>
+    <div id="bookmarks-tree" class="bookmarks-tree"></div>
+</section>
+
+<!-- Bookmark import modal -->
+<div id="bookmark-import-modal" class="modal hidden">
+    <div class="modal-content card">
+        <div class="modal-header">
+            <h2>一键导入书签</h2>
+            <button type="button" id="btn-close-import" class="modal-close">×</button>
+        </div>
+        <label for="import-bookmark-folder">导入到文件夹</label>
+        <select id="import-bookmark-folder"></select>
+        <label for="import-bookmark-urls">网址列表</label>
+        <textarea id="import-bookmark-urls" placeholder="每行输入一个网址，回车分割" rows="10"></textarea>
+        <div id="import-progress" class="import-progress hidden">
+            <progress id="import-progress-bar" value="0" max="100"></progress>
+            <span id="import-progress-text">准备导入...</span>
+        </div>
+        <div class="form-actions">
+            <button type="button" id="btn-cancel-import">取消</button>
+            <button type="button" id="btn-confirm-import">确认</button>
+        </div>
+    </div>
+</div>
+
+<!-- HTML bookmark import modal -->
+<div id="bookmark-html-import-modal" class="modal hidden">
+    <div class="modal-content card">
+        <div class="modal-header">
+            <h2>HTML 书签导入</h2>
+            <button type="button" id="btn-close-html-import" class="modal-close">×</button>
+        </div>
+        <label for="html-import-content">HTML 书签内容</label>
+        <textarea id="html-import-content" placeholder="粘贴浏览器导出的 HTML 书签内容（Netscape Bookmark File Format）" rows="10"></textarea>
+        <div class="form-actions">
+            <button type="button" id="btn-cancel-html-import">取消</button>
+            <button type="button" id="btn-confirm-html-import">确认</button>
+        </div>
+    </div>
+</div>
+
+<!-- Bookmark modal -->
+<div id="bookmark-modal" class="modal hidden">
+    <div class="modal-content card">
+        <div class="modal-header">
+            <h2 id="bookmark-modal-title">添加网站</h2>
+            <button type="button" id="btn-close-bookmark" class="modal-close">×</button>
+        </div>
+        <form id="bookmark-form">
+            <input type="hidden" id="bookmark-id">
+            <label>名称</label>
+            <input type="text" id="bookmark-title" placeholder="例如：知乎">
+            <label>网址</label>
+            <input type="url" id="bookmark-url" placeholder="https://www.zhihu.com" required>
+            <label>文件夹</label>
+            <select id="bookmark-folder-id"></select>
+            <label>图标</label>
+            <div class="bookmark-icon-preview-wrap">
+                <img id="bookmark-icon-preview" src="" alt="" class="hidden">
+                <div id="bookmark-icon-fallback" class="bookmark-icon-fallback">?</div>
+            </div>
+            <input type="file" id="bookmark-icon-file" accept="image/*,.svg">
+            <button type="button" id="btn-clear-bookmark-icon">恢复默认图标</button>
+            <div class="form-actions">
+                <button type="button" id="btn-cancel-bookmark">取消</button>
+                <button type="submit" id="btn-save-bookmark">添加</button>
+            </div>
+        </form>
+    </div>
+</div>
+
+<!-- Folder modal -->
+<div id="folder-modal" class="modal hidden">
+    <div class="modal-content card">
+        <div class="modal-header">
+            <h2 id="folder-modal-title">新建文件夹</h2>
+            <button type="button" id="btn-close-folder" class="modal-close">×</button>
+        </div>
+        <form id="folder-form">
+            <input type="hidden" id="folder-id">
+            <label>名称</label>
+            <input type="text" id="folder-name" placeholder="例如：常用" required>
+            <label>所属文件夹</label>
+            <select id="folder-parent-id"></select>
+            <div class="form-actions">
+                <button type="button" id="btn-cancel-folder">取消</button>
+                <button type="submit" id="btn-save-folder">保存</button>
+            </div>
+        </form>
+    </div>
+</div>
+
+<!-- Bookmark context menu -->
+<div id="bookmark-context-menu" class="context-menu hidden">
+    <div class="context-menu-item" data-action="copy">复制链接</div>
+    <div class="context-menu-item" data-action="edit">编辑标签</div>
+    <div class="context-menu-item" data-action="refresh-icon">刷新图标</div>
+    <div class="context-menu-item" data-action="pin-top">一键置顶</div>
+    <div class="context-menu-item" data-action="pin-bottom">一键置底</div>
+    <div class="context-menu-item" data-action="delete">删除标签</div>
+</div>
+
+<!-- Folder context menu -->
+<div id="folder-context-menu" class="context-menu hidden">
+    <div class="context-menu-item" data-action="toggle-expand">默认展开</div>
+    <div class="context-menu-item" data-action="rename">重命名</div>
+    <div class="context-menu-item" data-action="delete">删除文件夹</div>
+</div>

@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>抖音模式 - 资源</title>
+    <link rel="icon" href="/static/favicon.ico">
+    <link rel="stylesheet" href="/static/everything/douyin.css">
+</head>
+<body>
+    <div class="header-controls">
+        <a class="back-btn" href="javascript:;" onclick="goBack()">‹</a>
+        <div class="video-title" id="video-title">抖音模式</div>
+    </div>
+
+    <div class="video-container" id="video-container">
+        <video id="video-player" playsinline preload="metadata"></video>
+
+        <!-- Gesture zones -->
+        <div class="touch-zone zone-left" data-zone="left">
+            <div class="zone-hint">单击 -5s<br>双击 -1min</div>
+        </div>
+        <div class="touch-zone zone-center" data-zone="center">
+            <div class="zone-hint center-hint">单击 隐藏 / 显示<br>双击 播放 / 暂停<br>上下点击 切换视频</div>
+        </div>
+        <div class="touch-zone zone-right" data-zone="right">
+            <div class="zone-hint">单击 +5s<br>双击 +1min</div>
+        </div>
+    </div>
+
+    <div class="progress-bar" id="progress-bar">
+        <div class="progress-fill" id="progress-fill"></div>
+    </div>
+
+    <div class="loading" id="loading">加载中...</div>
+    <div class="error hidden" id="error"></div>
+    <div class="info hidden" id="info"></div>
+    <div class="nav-hint">左右拖动 快进/快退 · 上下滑动或点击 切换视频 · 长按调节倍速</div>
+    <div class="douyin-toast" id="douyin-toast"></div>
+
+    <script src="everything.js"></script>
+    <script src="douyin.js"></script>
+</body>
+</html>

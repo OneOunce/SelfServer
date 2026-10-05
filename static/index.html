@@ -45,7 +45,6 @@
                     <img id="cover-img" src="" alt="cover" class="hidden" draggable="false">
                     <div class="cover-menu">
                         <button id="menu-admin" class="hidden" title="管理">管理</button>
-                        <button id="menu-video" title="视频下载">下载</button>
                         <button id="menu-settings" title="个人设置">设置</button>
                         <button id="menu-clear-cache" title="清理">清理</button>
                         <button id="menu-backup" title="备份">备份</button>
@@ -53,6 +52,19 @@
                     </div>
                 </div>
                 <div class="profile-bar">
+                    <div class="module-picker">
+                        <button type="button" id="module-trigger" class="module-trigger" aria-haspopup="true" aria-expanded="false">
+                            <span class="module-trigger-icon" id="module-trigger-icon">📝</span>
+                            <span class="module-trigger-name" id="module-trigger-name">动态</span>
+                            <span class="module-trigger-grid" aria-hidden="true">
+                                <i></i><i></i><i></i><i></i>
+                            </span>
+                        </button>
+                        <div id="module-panel" class="module-panel" hidden>
+                            <div class="module-panel-title">模块</div>
+                            <div class="module-grid" id="module-grid"></div>
+                        </div>
+                    </div>
                     <div class="profile-info">
                         <div class="profile-name" id="nav-username"></div>
                         <div class="profile-bio" id="nav-bio"></div>
@@ -66,10 +78,11 @@
 
             <main class="main-content">
                 <div id="search-component"></div>
-                <div id="bookmarks-component"></div>
-                <div id="resources-component"></div>
-                <div id="editor-component"></div>
-                <div id="posts-component"></div>
+                <div id="bookmarks-component" class="module-view" data-module="bookmarks" hidden></div>
+                <div id="resources-component" class="module-view" data-module="resources" hidden></div>
+                <div id="video-component" class="module-view" data-module="video" hidden></div>
+                <div id="editor-component" class="module-view" data-module="moments" hidden></div>
+                <div id="posts-component" class="module-view" data-module="moments" hidden></div>
             </main>
         </div>
 

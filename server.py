@@ -439,8 +439,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.api_get_user(path[len("/api/users/"):])
             elif path.startswith("/everything/"):
                 self.handle_everything(path, parsed.query)
-            elif path.startswith("/video/"):
-                self.handle_video(path, parsed.query)
+            elif path.startswith("/video/api/"):
+                self.handle_video_api(path, parsed.query)
+            elif path == "/video" or path == "/video/":
+                # 视频下载现在是主页里的一个模块，旧地址只做兼容跳转
+                self.send_response(302)
+                self.send_header("Location", "/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
             elif path.startswith("/admin/"):
                 self.handle_admin(path, parsed.query)
             else:
@@ -2319,48 +2325,26 @@ class Handler(BaseHTTPRequestHandler):
     # --- 视频下载模块（可拆卸，缺失时全部降级） ---
 
     def _video_user(self) -> Optional[dict]:
-        """/video/ 下的所有接口都要求真实登录用户，游客与未登录一律拒绝。"""
+        """视频下载模块的所有接口都要求真实登录用户，游客与未登录一律拒绝。"""
         user = self._require_user()
         if not user or user.get("is_guest"):
             return None
         return user
 
-    def handle_video(self, path: str, query: str):
+    def handle_video_api(self, path: str, query: str):
+        """视频下载模块的接口。界面本身是主页里的组件，这里只提供数据。"""
         user = self._video_user()
         if not user:
-            if path == "/video/" or path == "/video/index.html":
-                # 页面未登录时回主页（首页有登录入口），比直接抛 401 更可用
-                self.send_response(302)
-                self.send_header("Location", "/")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-            else:
-                self._send_error(401, "未登录")
+            self._send_error(401, "未登录")
             return
-
-        if path == "/video/" or path == "/video/index.html":
-            self._serve_static_subdir("video/index.html")
-            return
-
-        if path.endswith((".html", ".js", ".css", ".ico", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp")):
-            rel = path[1:]
-            if rel.startswith("video/"):
-                self._serve_static_subdir(rel)
-            else:
-                self.send_error(404)
-            return
-
         if path == "/video/api/status":
-            self.api_video_status(user)
+            # 状态查询只读：config.json 由所有用户与运行中实例共享，
+            # 在轮询里写盘会让多用户互相覆盖并产生每秒级磁盘写入。
+            state = self.app.video.status(self._get_mount_points_for_user(user))
+            state["success"] = True
+            self._send_json(200, state, self._extra_headers() or None)
         else:
             self.send_error(404)
-
-    def api_video_status(self, user: dict):
-        # 状态查询只读：config.json 由所有用户与运行中实例共享，
-        # 在轮询里写盘会让多用户互相覆盖并产生每秒级磁盘写入。
-        state = self.app.video.status(self._get_mount_points_for_user(user))
-        state["success"] = True
-        self._send_json(200, state, self._extra_headers() or None)
 
     def api_video_start(self):
         user = self._video_user()
@@ -2378,7 +2362,6 @@ class Handler(BaseHTTPRequestHandler):
         result = self.app.video.stop()
         self._send_json(200 if result.get("ok") else 409, {"success": bool(result.get("ok")), **result},
                         self._extra_headers() or None)
-
 
     def api_video_directory(self):
         user = self._video_user()

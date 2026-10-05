@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>图片查看 - 资源</title>
+    <link rel="icon" href="/static/favicon.ico">
+    <link rel="stylesheet" href="/static/everything/image_viewer.css">
+</head>
+<body>
+    <div class="viewer" id="viewer">
+        <div class="loading" id="loading">加载中...</div>
+        <div id="error" class="error hidden"></div>
+        <img id="current-image" src="" alt="" style="display:none;">
+        <button class="close-btn" onclick="closeViewer()">×</button>
+        <button class="nav-btn prev-btn" onclick="prevImage()">‹</button>
+        <button class="nav-btn next-btn" onclick="nextImage()">›</button>
+        <div class="info" id="info"></div>
+    </div>
+
+    <script src="everything.js"></script>
+    <script src="image_viewer.js"></script>
+</body>
+</html>

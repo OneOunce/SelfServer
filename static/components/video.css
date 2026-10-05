@@ -1,111 +1,50 @@
-/* 视频下载页样式。刻意沿用下载器内页的视觉语言（#f5f5f7 底、纯白卡片、
-   系统蓝强调、12px 圆角），让外层工具条与内嵌界面看起来是一张页面。 */
+/* 主页「下载视频」模块样式。外壳沿用主页的白色卡片与绿色主色，
+   内嵌的下载器界面保持它自己的蓝色系，两者用圆角与边框做过渡。 */
 
-.video-body {
-    margin: 0;
-    background: #f5f5f7;
-    color: #1d1d1f;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
-        "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-    -webkit-font-smoothing: antialiased;
-    /* 桌面端整页不滚动：滚动只发生在内嵌的下载器界面里，避免双层滚动条 */
-    height: 100vh;
-    overflow: hidden;
-}
-
-.video-page {
-    --vd-accent: #0071e3;
-    --vd-accent-hover: #0077ed;
-    --vd-text: #1d1d1f;
-    --vd-text-2: #6e6e73;
-    --vd-text-3: #98989d;
+#video-component {
+    --vd-accent: var(--primary);
+    --vd-accent-hover: #06ad56;
+    --vd-text: var(--text);
+    --vd-text-2: var(--text-secondary);
+    --vd-text-3: #a0a0a0;
     --vd-surface: #fff;
-    --vd-line: rgba(0, 0, 0, .08);
-    --vd-line-strong: rgba(0, 0, 0, .13);
+    --vd-line: var(--border);
+    --vd-line-strong: #d0d0d0;
     --vd-green: #168c4b;
     --vd-red: #d70015;
     --vd-amber: #e8a33d;
-    --vd-radius: 12px;
-    --vd-shadow: 0 1px 2px rgba(0, 0, 0, .04), 0 8px 24px rgba(0, 0, 0, .06);
+    --vd-radius: 10px;
+    --vd-shadow: var(--shadow);
 
     box-sizing: border-box;
-    height: 100%;
-    padding: 20px 24px 24px;
+    flex: 1;
+    min-height: 0;
     display: flex;
     flex-direction: column;
-    gap: 14px;
-}
-
-/* ---------- 顶栏 ---------- */
-
-.video-header {
-    background: var(--vd-surface);
-    border: 1px solid var(--vd-line);
-    border-radius: var(--vd-radius);
-    box-shadow: var(--vd-shadow);
-    padding: 14px 20px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 16px;
-    -webkit-user-select: none;
-    -moz-user-select: none;
-    -ms-user-select: none;
-    user-select: none;
-}
-
-.video-header-left {
-    display: flex;
-    align-items: baseline;
     gap: 12px;
-    min-width: 0;
-}
-
-.video-header h1 {
-    margin: 0;
-    font-size: 17px;
-    font-weight: 600;
-    letter-spacing: .2px;
-}
-
-.video-header-sub {
-    font-size: 13px;
-    color: var(--vd-text-3);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-}
-
-.video-home-link {
-    flex-shrink: 0;
     font-size: 14px;
-    color: var(--vd-text-2);
-    text-decoration: none;
-    transition: color .15s ease-out;
 }
 
-.video-home-link:hover {
-    color: var(--vd-accent);
-}
-
-/* ---------- 状态条 / 目录条 ---------- */
+/* ---------- 状态条 ---------- */
 
 .video-bar {
     background: var(--vd-surface);
     border: 1px solid var(--vd-line);
     border-radius: var(--vd-radius);
     box-shadow: var(--vd-shadow);
-    padding: 12px 20px;
+    padding: 12px 16px;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 16px;
-    min-height: 56px;
+    flex-wrap: wrap;
     -webkit-user-select: none;
     -moz-user-select: none;
     -ms-user-select: none;
     user-select: none;
 }
+
+/* ---------- 状态条 ---------- */
 
 .video-status {
     display: flex;
@@ -457,15 +396,8 @@
 
 @media (max-width: 720px) {
     /* 窄屏回归自然文档流，工具条换行、页面整体可滚动 */
-    .video-body {
-        height: auto;
-        min-height: 100vh;
-        overflow: visible;
-    }
-    .video-page {
-        height: auto;
-        min-height: 100vh;
-        padding: 14px 14px 20px;
+    #video-component {
+        min-height: 0;
     }
     .video-bar {
         flex-direction: column;

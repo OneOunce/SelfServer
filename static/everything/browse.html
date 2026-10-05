@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>浏览 - 资源</title>
+    <link rel="icon" href="/static/favicon.ico">
+    <link rel="stylesheet" href="/static/style.css">
+    <link rel="stylesheet" href="/static/everything/browse.css">
+</head>
+<body>
+    <header class="everything-header">
+        <h1>浏览</h1>
+        <div class="everything-search-wrap">
+            <input type="text" id="search-input" placeholder="在当前挂载点中搜索..." autocomplete="off">
+            <span class="search-clear" id="search-clear">×</span>
+        </div>
+        <a class="home-link" href="index.html" style="color:var(--text-secondary);text-decoration:none;font-size:14px;">返回资源</a>
+    </header>
+
+    <main class="everything-body">
+        <div id="search-results" class="search-results-panel">
+            <div class="search-results-header">
+                <span class="search-results-title">搜索结果</span>
+                <span class="search-results-count" id="search-count"></span>
+                <button class="search-results-close" onclick="closeSearchResults()">×</button>
+            </div>
+            <div id="search-results-content"></div>
+        </div>
+
+        <div class="breadcrumbs" id="breadcrumbs"></div>
+
+        <div class="toolbar">
+            <div class="path-title" id="path-title"></div>
+            <div class="actions">
+                <button id="douyin-btn" onclick="openDouyin()">抖音模式</button>
+                <button id="list-view-btn" class="active" onclick="switchView('list')">列表</button>
+                <button id="grid-view-btn" onclick="switchView('grid')">图标</button>
+            </div>
+        </div>
+
+        <div id="list-view" class="file-list-container">
+            <table class="file-list">
+                <thead>
+                    <tr><th>名称</th><th>大小</th><th>修改日期</th><th>操作</th></tr>
+                </thead>
+                <tbody id="file-list-body"></tbody>
+            </table>
+        </div>
+
+        <div id="grid-view" class="file-grid" style="display:none;"></div>
+
+        <div id="empty-folder" class="empty-folder hidden">
+            <div style="font-size:48px;">📂</div>
+            <div>此文件夹为空</div>
+        </div>
+    </main>
+
+    <script src="everything.js"></script>
+    <script src="browse.js"></script>
+</body>
+</html>

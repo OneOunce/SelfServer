@@ -1,0 +1,944 @@
+const BOOKMARKS_COLLAPSE_KEY = 'selfserver.bookmarks.collapsed';
+
+class BookmarksManager {
+    constructor(app) {
+        this.app = app;
+        this.bookmarks = [];
+        this.folders = [];
+        this.editingBookmarks = false;
+        this.contextMenuBookmark = null;
+        this.contextMenuFolder = null;
+        this.draggingBookmarkItem = null;
+        this._bookmarkDragStartTime = 0;
+        this.bookmarkIconPath = '';
+        this.bookmarkIconDefaultUrl = '';
+        this.bookmarkIconFile = null;
+        this._bindEvents();
+    }
+
+    async load() {
+        const data = await API.get('/api/bookmarks');
+        this.bookmarks = data.bookmarks || [];
+        this.folders = data.folders || [];
+        this.render();
+        this._restoreCollapseState();
+    }
+
+    mainFolderId() {
+        const main = this.folders.find(f => f.is_main);
+        return main ? main.id : null;
+    }
+
+    render() {
+        const container = document.getElementById('bookmarks-tree');
+        if (!container) return;
+        container.innerHTML = '';
+        const mainId = this.mainFolderId();
+        if (this.editingBookmarks) {
+            container.ondragover = (e) => { e.preventDefault(); };
+            container.ondrop = (e) => {
+                e.preventDefault();
+                const dragged = this.draggingBookmarkItem;
+                if (!dragged) return;
+                const idx = this.getDropIndexInContainer(e, container);
+                this.reorderBookmarkItems(mainId, dragged, idx);
+            };
+        } else {
+            container.ondragover = null;
+            container.ondrop = null;
+        }
+        const items = this.getMixedBookmarkItems(mainId);
+        items.forEach(item => {
+            if (item.type === 'folder') {
+                container.appendChild(this.renderFolder(item.data, 0));
+            } else {
+                container.appendChild(this.renderBookmarkItem(item.data, mainId));
+            }
+        });
+    }
+
+    getMixedBookmarkItems(parentId) {
+        const folders = this.folders
+            .filter(f => f.parent_id === parentId && !f.is_main)
+            .map(f => ({ type: 'folder', id: f.id, order: f.display_order !== undefined ? f.display_order : f.sort_order, data: f }));
+        const bookmarks = this.bookmarks
+            .filter(b => b.folder_id === parentId)
+            .map(b => ({ type: 'bookmark', id: b.id, order: b.display_order !== undefined ? b.display_order : b.sort_order, data: b }));
+        return [...folders, ...bookmarks].sort((a, b) => a.order - b.order);
+    }
+
+    applyBookmarkItemOrder(parentId, items) {
+        items.forEach((item, i) => {
+            if (item.type === 'folder') {
+                const f = this.folders.find(x => x.id === item.id);
+                if (f) {
+                    f.display_order = i;
+                    f.sort_order = i;
+                    f.parent_id = parentId;
+                }
+            } else {
+                const b = this.bookmarks.find(x => x.id === item.id);
+                if (b) {
+                    b.display_order = i;
+                    b.sort_order = i;
+                    b.folder_id = parentId;
+                }
+            }
+        });
+    }
+
+    getBookmarkItemData(type, id) {
+        if (type === 'bookmark') return this.bookmarks.find(b => b.id === id);
+        if (type === 'folder') return this.folders.find(f => f.id === id);
+        return null;
+    }
+
+    isFolderDescendant(folderId, ancestorId) {
+        if (folderId === ancestorId) return true;
+        const folder = this.folders.find(f => f.id === folderId);
+        if (!folder || folder.parent_id === null || folder.parent_id === undefined) return false;
+        return this.isFolderDescendant(folder.parent_id, ancestorId);
+    }
+
+    reorderBookmarkItems(parentId, dragged, insertIdx) {
+        // Prevent moving a folder into itself or one of its descendants.
+        if (dragged.type === 'folder' && this.isFolderDescendant(parentId, dragged.id)) return;
+
+        let items = this.getMixedBookmarkItems(parentId);
+        const fromIdx = items.findIndex(i => i.type === dragged.type && i.id === dragged.id);
+        let moved;
+        if (fromIdx >= 0) {
+            [moved] = items.splice(fromIdx, 1);
+            if (insertIdx > fromIdx) insertIdx--;
+        } else {
+            const data = this.getBookmarkItemData(dragged.type, dragged.id);
+            if (!data) return;
+            moved = { type: dragged.type, id: dragged.id, order: 0, data };
+        }
+
+        insertIdx = Math.max(0, Math.min(insertIdx, items.length));
+        items.splice(insertIdx, 0, moved);
+        items.forEach((item, i) => { item.order = i; });
+        this.applyBookmarkItemOrder(parentId, items);
+        this.render();
+        API.post('/api/bookmark_items/reorder', {
+            items: items.map(item => ({ id: item.id, type: item.type, parent_id: parentId, sort_order: item.order })),
+        });
+    }
+
+    getDropPosition(e, targetEl) {
+        const rect = targetEl.getBoundingClientRect();
+        const horizontal = targetEl.classList.contains('bookmark-item');
+        const ratio = horizontal
+            ? (e.clientX - rect.left) / rect.width
+            : (e.clientY - rect.top) / rect.height;
+        return ratio < 0.5 ? 'before' : 'after';
+    }
+
+    handleBookmarkItemDrop(e, parentId, targetType, targetId, targetEl) {
+        const dragged = this.draggingBookmarkItem;
+        if (!dragged) return;
+        if (dragged.type === targetType && dragged.id === targetId) return;
+        const items = this.getMixedBookmarkItems(parentId);
+        const toIdx = items.findIndex(i => i.type === targetType && i.id === targetId);
+        if (toIdx < 0) return;
+        const position = this.getDropPosition(e, targetEl);
+        const insertIdx = position === 'after' ? toIdx + 1 : toIdx;
+        this.reorderBookmarkItems(parentId, dragged, insertIdx);
+    }
+
+    getDropIndexInContainer(e, container) {
+        const children = Array.from(container.children).filter(child =>
+            child.classList.contains('bookmark-item') || child.classList.contains('bookmark-folder')
+        );
+        if (children.length === 0) return 0;
+        for (let i = 0; i < children.length; i++) {
+            const rect = children[i].getBoundingClientRect();
+            if (e.clientY < rect.top) return i;
+            if (e.clientY <= rect.bottom && e.clientX < rect.left + rect.width / 2) return i;
+        }
+        return children.length;
+    }
+
+    collapseFolderWithoutRender(folder, wrapper) {
+        folder.expanded = false;
+        const toggle = wrapper.querySelector('.folder-toggle');
+        if (toggle) toggle.textContent = '▶';
+        const body = wrapper.querySelector('.bookmark-folder-body');
+        if (body) body.classList.add('hidden');
+        API.put(`/api/bookmark_folders/${folder.id}`, { expanded: false });
+    }
+
+    renderFolder(folder, depth) {
+        const wrapper = document.createElement('div');
+        wrapper.className = 'bookmark-folder';
+        wrapper.dataset.folderId = folder.id;
+        wrapper.dataset.itemType = 'folder';
+        wrapper.dataset.parentId = folder.parent_id;
+        wrapper.style.paddingLeft = `${depth * 16}px`;
+
+        const header = document.createElement('div');
+        header.className = 'bookmark-folder-header';
+        header.innerHTML = `<span class="folder-toggle">${folder.expanded ? '▼' : '▶'}</span><span class="folder-name">${this.app.escapeHtml(folder.name)}</span>`;
+        header.onclick = (e) => {
+            if (Date.now() - (this._bookmarkDragStartTime || 0) < 300) return;
+            const clickedHeader = e.target.closest('.bookmark-folder-header');
+            if (clickedHeader !== header) return;
+            this.toggleFolder(folder.id);
+        };
+        header.oncontextmenu = (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            this.showFolderContextMenu(e, folder);
+        };
+
+        const body = document.createElement('div');
+        body.className = 'bookmark-folder-body';
+        if (!folder.expanded) body.classList.add('hidden');
+
+        if (this.editingBookmarks) {
+            wrapper.draggable = true;
+            header.style.cursor = 'move';
+            wrapper.ondragstart = (e) => {
+                e.stopPropagation();
+                this._bookmarkDragStartTime = Date.now();
+                this.draggingBookmarkItem = { type: 'folder', id: folder.id, parentId: folder.parent_id };
+                wrapper.classList.add('dragging');
+                if (folder.expanded) {
+                    this.collapseFolderWithoutRender(folder, wrapper);
+                }
+            };
+            wrapper.ondragend = (e) => {
+                e.stopPropagation();
+                this.draggingBookmarkItem = null;
+                wrapper.classList.remove('dragging');
+            };
+            header.ondragover = (e) => { e.preventDefault(); };
+            header.ondrop = (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                const dragged = this.draggingBookmarkItem;
+                if (!dragged) return;
+                this.reorderBookmarkItems(folder.id, dragged, 0);
+            };
+            wrapper.ondragover = (e) => { e.preventDefault(); };
+            wrapper.ondrop = (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                this.handleBookmarkItemDrop(e, folder.parent_id, 'folder', folder.id, wrapper);
+            };
+            body.ondragover = (e) => { e.preventDefault(); };
+            body.ondrop = (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                const dragged = this.draggingBookmarkItem;
+                if (!dragged) return;
+                const idx = this.getDropIndexInContainer(e, body);
+                this.reorderBookmarkItems(folder.id, dragged, idx);
+            };
+        }
+
+        const childItems = this.getMixedBookmarkItems(folder.id);
+        childItems.forEach(item => {
+            if (item.type === 'folder') {
+                body.appendChild(this.renderFolder(item.data, depth + 1));
+            } else {
+                body.appendChild(this.renderBookmarkItem(item.data, folder.id));
+            }
+        });
+
+        wrapper.appendChild(header);
+        wrapper.appendChild(body);
+        return wrapper;
+    }
+
+    renderBookmarkItem(bookmark, folderId) {
+        const el = document.createElement(this.editingBookmarks ? 'div' : 'a');
+        el.className = 'bookmark-item';
+        el.dataset.bookmarkId = bookmark.id;
+        el.dataset.itemType = 'bookmark';
+        el.dataset.parentId = folderId;
+        if (!this.editingBookmarks) {
+            el.href = bookmark.url;
+            el.target = '_blank';
+        } else {
+            el.draggable = true;
+            el.ondragstart = (e) => {
+                e.stopPropagation();
+                this.draggingBookmarkItem = { type: 'bookmark', id: bookmark.id, parentId: folderId };
+                el.classList.add('dragging');
+            };
+            el.ondragend = (e) => {
+                e.stopPropagation();
+                this.draggingBookmarkItem = null;
+                el.classList.remove('dragging');
+            };
+            el.ondragover = (e) => { e.preventDefault(); };
+            el.ondrop = (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                this.handleBookmarkItemDrop(e, folderId, 'bookmark', bookmark.id, el);
+            };
+        }
+        const icon = document.createElement('img');
+        icon.src = bookmark.icon || `/api/favicon?url=${encodeURIComponent(bookmark.url)}`;
+        icon.onerror = () => { icon.style.visibility = 'hidden'; };
+        const title = document.createElement('span');
+        title.textContent = bookmark.title;
+        el.append(icon, title);
+        if (this.editingBookmarks) {
+            const delBtn = document.createElement('button');
+            delBtn.className = 'bookmark-delete-btn';
+            delBtn.textContent = '×';
+            delBtn.onclick = (e) => { e.stopPropagation(); this.deleteBookmark(bookmark.id); };
+            el.append(delBtn);
+        }
+        el.oncontextmenu = (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            this.showBookmarkContextMenu(e, bookmark);
+        };
+        return el;
+    }
+
+    _restoreCollapseState() {
+        let collapsed = false;
+        try {
+            collapsed = localStorage.getItem(BOOKMARKS_COLLAPSE_KEY) === '1';
+        } catch (e) {
+            collapsed = false;
+        }
+        const card = document.querySelector('.bookmarks-card');
+        const toggle = document.querySelector('.bookmarks-collapse-toggle');
+        if (card) card.classList.toggle('collapsed', collapsed);
+        if (toggle) {
+            toggle.textContent = collapsed ? '▸' : '▾';
+            toggle.title = collapsed ? '点击展开全部书签' : '点击收起全部书签';
+        }
+    }
+
+    toggleBookmarksCollapse() {
+        const card = document.querySelector('.bookmarks-card');
+        if (!card) return;
+        const collapsed = card.classList.toggle('collapsed');
+        const toggle = document.querySelector('.bookmarks-collapse-toggle');
+        if (toggle) {
+            toggle.textContent = collapsed ? '▸' : '▾';
+            toggle.title = collapsed ? '点击展开全部书签' : '点击收起全部书签';
+        }
+        try {
+            localStorage.setItem(BOOKMARKS_COLLAPSE_KEY, collapsed ? '1' : '0');
+        } catch (e) { /* ignore */ }
+    }
+
+    async toggleFolder(folderId) {
+        const folder = this.folders.find(f => f.id === folderId);
+        if (!folder) return;
+        folder.expanded = !folder.expanded;
+        this.render();
+        await API.put(`/api/bookmark_folders/${folderId}`, { expanded: folder.expanded });
+    }
+
+    showBookmarkContextMenu(e, bookmark) {
+        this.contextMenuBookmark = bookmark;
+        this.contextMenuFolder = null;
+        document.getElementById('bookmark-context-menu').classList.add('hidden');
+        document.getElementById('folder-context-menu').classList.add('hidden');
+        this.showContextMenu(e, 'bookmark-context-menu');
+    }
+
+    showFolderContextMenu(e, folder) {
+        this.contextMenuFolder = folder;
+        this.contextMenuBookmark = null;
+        document.getElementById('bookmark-context-menu').classList.add('hidden');
+        document.getElementById('folder-context-menu').classList.add('hidden');
+        const menu = document.getElementById('folder-context-menu');
+        const toggleItem = menu.querySelector('[data-action="toggle-expand"]');
+        toggleItem.textContent = folder.expanded ? '默认收起' : '默认展开';
+        this.showContextMenu(e, 'folder-context-menu');
+    }
+
+    showContextMenu(e, menuId) {
+        const menu = document.getElementById(menuId);
+        menu.classList.remove('hidden');
+        const rect = menu.getBoundingClientRect();
+        const x = Math.max(8, Math.min(e.clientX, window.innerWidth - rect.width - 8));
+        const y = Math.max(8, Math.min(e.clientY, window.innerHeight - rect.height - 8));
+        menu.style.left = `${x}px`;
+        menu.style.top = `${y}px`;
+    }
+
+    async moveBookmarkToFolder(folderId) {
+        const item = this.draggingBookmarkItem;
+        if (!item || item.type !== 'bookmark' || item.parentId === folderId) return;
+        await API.put(`/api/bookmarks/${item.id}`, { folder_id: folderId });
+        this.load();
+    }
+
+    async pinBookmark(bookmark, position) {
+        const items = this.bookmarks
+            .filter(b => b.folder_id === bookmark.folder_id)
+            .sort((a, b) => (a.display_order !== undefined ? a.display_order : a.sort_order) - (b.display_order !== undefined ? b.display_order : b.sort_order));
+        const idx = items.findIndex(b => b.id === bookmark.id);
+        if (idx < 0) return;
+        const [moved] = items.splice(idx, 1);
+        if (position === 'top') {
+            items.unshift(moved);
+        } else {
+            items.push(moved);
+        }
+        items.forEach((b, i) => { b.sort_order = i; b.display_order = i; });
+        await API.post('/api/bookmark_items/reorder', {
+            items: items.map((b, i) => ({ id: b.id, type: 'bookmark', parent_id: b.folder_id, sort_order: i })),
+        });
+        this.load();
+    }
+
+    toggleEditBookmarks() {
+        this.editingBookmarks = !this.editingBookmarks;
+        const btn = document.getElementById('btn-edit-bookmarks');
+        if (btn) btn.textContent = this.editingBookmarks ? '完成' : '= 排序';
+        this.render();
+    }
+
+    bindBookmarkImport() {
+        const oneClickModal = document.getElementById('bookmark-import-modal');
+        const htmlModal = document.getElementById('bookmark-html-import-modal');
+        const openBtn = document.getElementById('btn-import-bookmarks');
+        const menu = document.getElementById('bookmark-import-menu');
+        const oneClickTextarea = document.getElementById('import-bookmark-urls');
+        const htmlTextarea = document.getElementById('html-import-content');
+        const folderSelect = document.getElementById('import-bookmark-folder');
+        if (!openBtn) return;
+
+        const closeMenu = () => {
+            if (menu) menu.classList.add('hidden');
+        };
+
+        openBtn.onclick = (e) => {
+            e.stopPropagation();
+            menu.classList.toggle('hidden');
+        };
+
+        if (menu) {
+            menu.querySelectorAll('.import-menu-item').forEach(item => {
+                item.onclick = () => {
+                    closeMenu();
+                    const action = item.dataset.action;
+                    if (action === 'one-click') {
+                        this.app.closeAllToolbarDropdowns();
+                        oneClickTextarea.value = '';
+                        this.populateFolderSelect(folderSelect);
+                        oneClickModal.classList.remove('hidden');
+                        oneClickTextarea.focus();
+                    } else if (action === 'html') {
+                        this.app.closeAllToolbarDropdowns();
+                        htmlTextarea.value = '';
+                        htmlModal.classList.remove('hidden');
+                        htmlTextarea.focus();
+                    }
+                };
+            });
+            document.addEventListener('click', (e) => {
+                if (!openBtn.contains(e.target) && !menu.contains(e.target)) {
+                    closeMenu();
+                }
+            });
+        }
+
+        const closeOneClick = document.getElementById('btn-close-import');
+        const cancelOneClick = document.getElementById('btn-cancel-import');
+        const confirmOneClick = document.getElementById('btn-confirm-import');
+        if (closeOneClick) closeOneClick.onclick = () => this.closeBookmarkImportModal();
+        if (cancelOneClick) cancelOneClick.onclick = () => this.closeBookmarkImportModal();
+        if (confirmOneClick) confirmOneClick.onclick = () => this.importBookmarks();
+        if (oneClickModal) {
+            this.app.setupModalDismiss(oneClickModal, () => this.closeBookmarkImportModal());
+        }
+
+        const closeHtml = document.getElementById('btn-close-html-import');
+        const cancelHtml = document.getElementById('btn-cancel-html-import');
+        const confirmHtml = document.getElementById('btn-confirm-html-import');
+        if (closeHtml) closeHtml.onclick = () => this.closeBookmarkHtmlImportModal();
+        if (cancelHtml) cancelHtml.onclick = () => this.closeBookmarkHtmlImportModal();
+        if (confirmHtml) confirmHtml.onclick = () => this.importHtmlBookmarks();
+        if (htmlModal) {
+            this.app.setupModalDismiss(htmlModal, () => this.closeBookmarkHtmlImportModal());
+        }
+    }
+
+    closeBookmarkImportModal() {
+        const modal = document.getElementById('bookmark-import-modal');
+        if (modal) modal.classList.add('hidden');
+    }
+
+    closeBookmarkHtmlImportModal() {
+        const modal = document.getElementById('bookmark-html-import-modal');
+        if (modal) modal.classList.add('hidden');
+    }
+
+    async importHtmlBookmarks() {
+        const textarea = document.getElementById('html-import-content');
+        if (!textarea) return;
+        const html = textarea.value.trim();
+        if (!html) {
+            alert('请输入 HTML 书签内容');
+            return;
+        }
+        const data = await API.post('/api/bookmarks/import_html', { html });
+        if (data.success) {
+            textarea.value = '';
+            this.closeBookmarkHtmlImportModal();
+            this.load();
+            alert(`导入完成，成功 ${(data.created || []).length} 条，失败 ${(data.failed || []).length} 条`);
+        } else {
+            alert(data.message || data.error || '导入失败');
+        }
+    }
+
+    async importBookmarks() {
+        const textarea = document.getElementById('import-bookmark-urls');
+        const folderSelect = document.getElementById('import-bookmark-folder');
+        const progressWrap = document.getElementById('import-progress');
+        const progressBar = document.getElementById('import-progress-bar');
+        const progressText = document.getElementById('import-progress-text');
+        if (!textarea) return;
+        const urls = textarea.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+        if (urls.length === 0) {
+            alert('请输入至少一个网址');
+            return;
+        }
+        const folderId = folderSelect ? folderSelect.value : '';
+        if (progressWrap) progressWrap.classList.remove('hidden');
+        if (progressBar) {
+            progressBar.value = 0;
+            progressBar.max = 100;
+        }
+        if (progressText) progressText.textContent = '正在导入 0/' + urls.length + '...';
+
+        const batchSize = 3;
+        const createdAll = [];
+        const failedAll = [];
+        for (let i = 0; i < urls.length; i += batchSize) {
+            const batch = urls.slice(i, i + batchSize);
+            const completed = Math.min(i + batchSize, urls.length);
+            if (progressBar) progressBar.value = (completed / urls.length) * 100;
+            if (progressText) progressText.textContent = `正在导入 ${completed}/${urls.length}...`;
+            const payload = { urls: batch };
+            if (folderId) payload.folder_id = parseInt(folderId, 10);
+            const data = await API.post('/api/bookmarks/import', payload);
+            if (data.success) {
+                createdAll.push(...(data.created || []));
+                failedAll.push(...(data.failed || []));
+            } else {
+                batch.forEach(url => failedAll.push({ url, reason: data.error || data.message || '导入失败' }));
+            }
+        }
+
+        if (progressWrap) progressWrap.classList.add('hidden');
+        textarea.value = '';
+        this.closeBookmarkImportModal();
+        this.load();
+        alert(`导入完成，成功 ${createdAll.length} 条，失败 ${failedAll.length} 条`);
+    }
+
+    populateFolderSelect(selectEl, selectedFolderId = null) {
+        if (!selectEl) return;
+        selectEl.innerHTML = '';
+        const mainId = this.mainFolderId();
+        const mainOpt = document.createElement('option');
+        mainOpt.value = mainId || '';
+        mainOpt.textContent = '主文件夹';
+        selectEl.appendChild(mainOpt);
+
+        const rootFolders = this.folders.filter(f => f.parent_id === mainId && !f.is_main).sort((a, b) => a.sort_order - b.sort_order);
+        const addOptions = (folders, prefix) => {
+            folders.forEach(f => {
+                const opt = document.createElement('option');
+                opt.value = f.id;
+                opt.textContent = prefix + f.name;
+                selectEl.appendChild(opt);
+                const children = this.folders.filter(child => child.parent_id === f.id && !child.is_main).sort((a, b) => a.sort_order - b.sort_order);
+                addOptions(children, prefix + '　');
+            });
+        };
+        addOptions(rootFolders, '　');
+
+        if (selectedFolderId !== null && selectedFolderId !== undefined) {
+            selectEl.value = selectedFolderId;
+        } else if (mainId) {
+            selectEl.value = mainId;
+        }
+    }
+
+    openBookmarkModal(bookmark = null) {
+        this.app.closeAllToolbarDropdowns();
+        const modal = document.getElementById('bookmark-modal');
+        const titleEl = document.getElementById('bookmark-modal-title');
+        const idEl = document.getElementById('bookmark-id');
+        const titleInput = document.getElementById('bookmark-title');
+        const urlInput = document.getElementById('bookmark-url');
+        const folderSelect = document.getElementById('bookmark-folder-id');
+        const saveBtn = document.getElementById('btn-save-bookmark');
+        if (!modal) return;
+
+        this.bookmarkIconFile = null;
+        this.bookmarkIconDefaultUrl = '';
+        const fileInput = document.getElementById('bookmark-icon-file');
+        if (fileInput) fileInput.value = '';
+
+        this.populateFolderSelect(folderSelect, bookmark ? bookmark.folder_id : null);
+
+        if (bookmark) {
+            titleEl.textContent = '编辑网站';
+            idEl.value = bookmark.id;
+            titleInput.value = bookmark.title;
+            urlInput.value = bookmark.url;
+            this.bookmarkIconPath = bookmark.icon || '';
+            this.bookmarkIconDefaultUrl = bookmark.icon ? '' : `/api/favicon?url=${encodeURIComponent(bookmark.url)}`;
+            saveBtn.textContent = '保存';
+        } else {
+            titleEl.textContent = '添加网站';
+            idEl.value = '';
+            titleInput.value = '';
+            urlInput.value = '';
+            this.bookmarkIconPath = '';
+            saveBtn.textContent = '添加';
+        }
+        this.renderBookmarkIconPreview();
+        modal.classList.remove('hidden');
+    }
+
+    closeBookmarkModal() {
+        const modal = document.getElementById('bookmark-modal');
+        if (modal) modal.classList.add('hidden');
+        this.bookmarkIconFile = null;
+        this.bookmarkIconPath = '';
+        this.bookmarkIconDefaultUrl = '';
+        this.contextMenuBookmark = null;
+        this.contextMenuFolder = null;
+    }
+
+    renderBookmarkIconPreview() {
+        const img = document.getElementById('bookmark-icon-preview');
+        const fallback = document.getElementById('bookmark-icon-fallback');
+        if (!img || !fallback) return;
+        let src = '';
+        if (this.bookmarkIconFile) {
+            src = URL.createObjectURL(this.bookmarkIconFile);
+        } else if (this.bookmarkIconPath) {
+            src = this.app.normalizeImageUrl(this.bookmarkIconPath);
+        } else if (this.bookmarkIconDefaultUrl) {
+            src = this.bookmarkIconDefaultUrl;
+        }
+        if (src) {
+            img.src = src;
+            img.classList.remove('hidden');
+            fallback.classList.add('hidden');
+        } else {
+            img.src = '';
+            img.classList.add('hidden');
+            fallback.classList.remove('hidden');
+        }
+    }
+
+    async uploadBookmarkIcon(file) {
+        const form = new FormData();
+        form.append('file', file);
+        const res = await fetch('/api/upload/image', { method: 'POST', body: form, credentials: 'same-origin' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.success) {
+            throw new Error(data.error || data.message || '上传失败');
+        }
+        return data.path;
+    }
+
+    async saveBookmark(e) {
+        e.preventDefault();
+        const id = document.getElementById('bookmark-id').value;
+        const title = document.getElementById('bookmark-title').value.trim();
+        const url = document.getElementById('bookmark-url').value.trim();
+        let folderId = document.getElementById('bookmark-folder-id').value;
+        if (!url) return;
+
+        let icon = this.bookmarkIconPath;
+        if (this.bookmarkIconFile) {
+            try {
+                icon = await this.uploadBookmarkIcon(this.bookmarkIconFile);
+            } catch (err) {
+                alert('图标上传失败：' + err.message);
+                return;
+            }
+        } else if (!icon && url) {
+            // 触发服务端缓存网页图标，避免目标站点不可达时无法显示
+            try {
+                await fetch(`/api/favicon?url=${encodeURIComponent(url)}`, { credentials: 'same-origin' });
+            } catch (err) {
+                // 缓存失败不影响保存，后续显示时仍会尝试从该接口读取
+            }
+            icon = `/api/favicon?url=${encodeURIComponent(url)}`;
+        }
+
+        const payload = { title, url, icon };
+        if (!folderId) folderId = this.mainFolderId() || '';
+        if (folderId) payload.folder_id = parseInt(folderId, 10);
+
+        if (id) {
+            await API.put(`/api/bookmarks/${id}`, payload);
+            this.closeBookmarkModal();
+            this.app.showToast('书签保存成功');
+            this.load();
+        } else {
+            this.closeBookmarkModal();
+            this.app.showToast('正在添加书签...', 30000);
+            try {
+                await API.post('/api/bookmarks', payload);
+                this.app.showToast('书签添加成功');
+                this.load();
+            } catch (err) {
+                this.app.showToast('书签添加失败');
+            }
+        }
+    }
+
+    async deleteBookmark(id) {
+        await API.del(`/api/bookmarks/${id}`);
+        this.load();
+    }
+
+    bindBookmarkModal() {
+        const form = document.getElementById('bookmark-form');
+        const closeBtn = document.getElementById('btn-close-bookmark');
+        const cancelBtn = document.getElementById('btn-cancel-bookmark');
+        const modal = document.getElementById('bookmark-modal');
+        const previewWrap = document.querySelector('.bookmark-icon-preview-wrap');
+        const fileInput = document.getElementById('bookmark-icon-file');
+        const clearBtn = document.getElementById('btn-clear-bookmark-icon');
+
+        if (form) form.onsubmit = (e) => this.saveBookmark(e);
+        if (closeBtn) closeBtn.onclick = () => this.closeBookmarkModal();
+        if (cancelBtn) cancelBtn.onclick = () => this.closeBookmarkModal();
+        if (modal) this.app.setupModalDismiss(modal, () => this.closeBookmarkModal());
+        if (previewWrap) previewWrap.onclick = () => { if (fileInput) fileInput.click(); };
+        if (fileInput) {
+            fileInput.onchange = (e) => {
+                this.bookmarkIconFile = e.target.files[0] || null;
+                this.renderBookmarkIconPreview();
+            };
+        }
+        if (clearBtn) {
+            clearBtn.onclick = () => {
+                this.bookmarkIconFile = null;
+                this.bookmarkIconPath = '';
+                this.bookmarkIconDefaultUrl = '';
+                if (fileInput) fileInput.value = '';
+                this.renderBookmarkIconPreview();
+            };
+        }
+    }
+
+    bindContextMenu() {
+        const bookmarkMenu = document.getElementById('bookmark-context-menu');
+        const folderMenu = document.getElementById('folder-context-menu');
+        if (!bookmarkMenu || !folderMenu) return;
+
+        bookmarkMenu.oncontextmenu = (e) => e.preventDefault();
+        folderMenu.oncontextmenu = (e) => e.preventDefault();
+
+        const closeMenus = (e) => {
+            if (!bookmarkMenu.contains(e.target)) bookmarkMenu.classList.add('hidden');
+            if (!folderMenu.contains(e.target)) folderMenu.classList.add('hidden');
+        };
+        document.addEventListener('click', closeMenus);
+        document.addEventListener('contextmenu', closeMenus);
+
+        bookmarkMenu.querySelectorAll('.context-menu-item').forEach(item => {
+            item.onclick = () => {
+                const action = item.dataset.action;
+                const b = this.contextMenuBookmark;
+                bookmarkMenu.classList.add('hidden');
+                if (!b) return;
+                if (action === 'copy') {
+                    navigator.clipboard.writeText(b.url)
+                        .then(() => this.app.showToast('链接已复制'))
+                        .catch(() => alert('复制失败，请手动复制'));
+                } else if (action === 'edit') {
+                    this.openBookmarkModal(b);
+                } else if (action === 'refresh-icon') {
+                    this.refreshBookmarkIcon(b);
+                } else if (action === 'pin-top') {
+                    this.pinBookmark(b, 'top');
+                } else if (action === 'pin-bottom') {
+                    this.pinBookmark(b, 'bottom');
+                } else if (action === 'delete') {
+                    this.deleteBookmark(b.id);
+                }
+            };
+        });
+
+        folderMenu.querySelectorAll('.context-menu-item').forEach(item => {
+            item.onclick = () => {
+                const action = item.dataset.action;
+                const f = this.contextMenuFolder;
+                folderMenu.classList.add('hidden');
+                if (!f) return;
+                if (action === 'toggle-expand') {
+                    this.toggleFolder(f.id);
+                } else if (action === 'rename') {
+                    this.openFolderModal(f);
+                } else if (action === 'delete') {
+                    this.deleteFolder(f.id);
+                }
+            };
+        });
+    }
+
+    bindFolderModal() {
+        const form = document.getElementById('folder-form');
+        const closeBtn = document.getElementById('btn-close-folder');
+        const cancelBtn = document.getElementById('btn-cancel-folder');
+        const modal = document.getElementById('folder-modal');
+        if (form) form.onsubmit = (e) => this.saveFolder(e);
+        if (closeBtn) closeBtn.onclick = () => this.closeFolderModal();
+        if (cancelBtn) cancelBtn.onclick = () => this.closeFolderModal();
+        if (modal) this.app.setupModalDismiss(modal, () => this.closeFolderModal());
+    }
+
+    openFolderModal(folder = null, parentId = null) {
+        this.app.closeAllToolbarDropdowns();
+        const modal = document.getElementById('folder-modal');
+        const titleEl = document.getElementById('folder-modal-title');
+        const idEl = document.getElementById('folder-id');
+        const parentSelect = document.getElementById('folder-parent-id');
+        const nameInput = document.getElementById('folder-name');
+        const saveBtn = document.getElementById('btn-save-folder');
+        if (!modal) return;
+
+        const excludeIds = new Set();
+        if (folder) {
+            const collectDescendants = (pid) => {
+                this.folders.filter(f => f.parent_id === pid && !f.is_main).forEach(f => {
+                    excludeIds.add(f.id);
+                    collectDescendants(f.id);
+                });
+            };
+            excludeIds.add(folder.id);
+            collectDescendants(folder.id);
+        }
+
+        parentSelect.innerHTML = '';
+        const mainId = this.mainFolderId();
+        const mainOpt = document.createElement('option');
+        mainOpt.value = mainId || '';
+        mainOpt.textContent = '主文件夹';
+        parentSelect.appendChild(mainOpt);
+
+        const rootFolders = this.folders.filter(f => f.parent_id === mainId && !f.is_main).sort((a, b) => a.sort_order - b.sort_order);
+        const addOptions = (folders, prefix) => {
+            folders.forEach(f => {
+                if (excludeIds.has(f.id)) return;
+                const opt = document.createElement('option');
+                opt.value = f.id;
+                opt.textContent = prefix + f.name;
+                parentSelect.appendChild(opt);
+                const children = this.folders.filter(child => child.parent_id === f.id && !child.is_main).sort((a, b) => a.sort_order - b.sort_order);
+                addOptions(children, prefix + '　');
+            });
+        };
+        addOptions(rootFolders, '　');
+
+        if (folder) {
+            titleEl.textContent = '编辑文件夹';
+            idEl.value = folder.id;
+            parentSelect.value = folder.parent_id || mainId || '';
+            nameInput.value = folder.name;
+            saveBtn.textContent = '保存';
+        } else {
+            titleEl.textContent = '新建文件夹';
+            idEl.value = '';
+            parentSelect.value = parentId || mainId || '';
+            nameInput.value = '';
+            saveBtn.textContent = '新建';
+        }
+        modal.classList.remove('hidden');
+    }
+
+    closeFolderModal() {
+        const modal = document.getElementById('folder-modal');
+        if (modal) modal.classList.add('hidden');
+        this.contextMenuFolder = null;
+    }
+
+    async saveFolder(e) {
+        e.preventDefault();
+        const id = document.getElementById('folder-id').value;
+        const name = document.getElementById('folder-name').value.trim();
+        const parentId = document.getElementById('folder-parent-id').value;
+        if (!name) return;
+
+        const payload = { name };
+        if (parentId) payload.parent_id = parseInt(parentId, 10);
+
+        if (id) {
+            await API.put(`/api/bookmark_folders/${id}`, payload);
+        } else {
+            await API.post('/api/bookmark_folders', payload);
+        }
+        this.closeFolderModal();
+        this.load();
+    }
+
+    async deleteFolder(id) {
+        await API.del(`/api/bookmark_folders/${id}`);
+        this.load();
+    }
+
+    async refreshBookmarkIcon(bookmark) {
+        if (!bookmark || !bookmark.url) return;
+        this.app.showToast('正在刷新图标...');
+        await fetch(`/api/favicon?url=${encodeURIComponent(bookmark.url)}`, { credentials: 'same-origin' });
+        this.render();
+        this.app.showToast('图标已刷新');
+    }
+
+    async refreshAllIcons() {
+        if (!this.bookmarks || this.bookmarks.length === 0) return;
+        this.app.showToast('正在批量刷新图标...');
+        for (const b of this.bookmarks) {
+            if (b.url) {
+                await fetch(`/api/favicon?url=${encodeURIComponent(b.url)}`, { credentials: 'same-origin' });
+            }
+        }
+        this.render();
+        this.app.showToast('所有图标已刷新');
+    }
+
+    _bindEvents() {
+        const addBookmarkBtn = document.getElementById('btn-add-bookmark');
+        const addFolderBtn = document.getElementById('btn-add-folder');
+        const editBookmarksBtn = document.getElementById('btn-edit-bookmarks');
+        if (addBookmarkBtn) addBookmarkBtn.onclick = () => this.openBookmarkModal();
+        if (addFolderBtn) addFolderBtn.onclick = () => this.openFolderModal();
+        if (editBookmarksBtn) editBookmarksBtn.onclick = () => this.toggleEditBookmarks();
+
+        const bookmarksTitle = document.querySelector('.bookmarks-title');
+        if (bookmarksTitle) {
+            bookmarksTitle.style.cursor = 'pointer';
+            bookmarksTitle.title = '点击刷新所有书签图标';
+            bookmarksTitle.onclick = () => this.refreshAllIcons();
+        }
+
+        const toolbar = document.querySelector('.bookmarks-toolbar');
+        if (toolbar) {
+            toolbar.addEventListener('click', (e) => {
+                if (e.target.closest('.bookmarks-title') || e.target.closest('.bookmarks-actions')) return;
+                this.toggleBookmarksCollapse();
+            });
+        }
+
+        this.bindBookmarkImport();
+        this.bindBookmarkModal();
+        this.bindFolderModal();
+        this.bindContextMenu();
+    }
+}

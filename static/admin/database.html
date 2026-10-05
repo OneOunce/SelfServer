@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>数据库管理 - 我的书页</title>
+    <link rel="icon" href="/static/favicon.ico">
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <div class="admin-container">
+        <nav id="admin-nav" class="admin-nav"></nav>
+
+        <div class="admin-body">
+            <h1 class="admin-title">数据库管理</h1>
+
+            <div class="admin-section">
+                <h2>数据库状态</h2>
+                <div class="stat-cards" id="stat-cards">
+                    <div class="stat-card"><div class="stat-value" id="stat-db-size">-</div><div class="stat-label">数据库大小</div></div>
+                    <div class="stat-card"><div class="stat-value" id="stat-uptime">-</div><div class="stat-label">运行时间</div></div>
+                </div>
+                <div class="admin-table-wrap" style="margin-top:16px;">
+                    <table class="admin-table">
+                        <thead><tr><th>表名</th><th>记录数</th></tr></thead>
+                        <tbody id="table-counts-body"></tbody>
+                    </table>
+                </div>
+            </div>
+
+            <div class="admin-section">
+                <h2>备份</h2>
+                <div class="admin-actions">
+                    <button id="btn-backup-now" type="button">立即备份</button>
+                </div>
+                <div id="backup-message" class="admin-message hidden"></div>
+            </div>
+
+            <div class="admin-section">
+                <h2>备份列表</h2>
+                <div id="backups-list" class="admin-data-list">加载中...</div>
+            </div>
+        </div>
+    </div>
+
+    <script src="admin.js"></script>
+    <script>
+        async function init() {
+            if (!await checkAdmin()) return;
+            renderAdminNav();
+            setNavActive('nav-database');
+            await loadStats();
+            await loadBackups();
+            document.getElementById('btn-backup-now').onclick = backupNow;
+        }
+
+        async function loadStats() {
+            const data = await AAPI.get('/admin/api/stats');
+            if (!data.success) return;
+            const s = data.stats;
+            document.getElementById('stat-db-size').textContent = formatBytes(s.db_size_bytes);
+            document.getElementById('stat-uptime').textContent = formatUptime(s.uptime_seconds);
+
+            const tbody = document.getElementById('table-counts-body');
+            const counts = s.table_counts || {};
+            const rows = Object.entries(counts).map(([name, cnt]) => `
+                <tr><td>${escapeHtml(name)}</td><td>${cnt}</td></tr>
+            `).join('');
+            tbody.innerHTML = rows || '<tr><td colspan="2" class="admin-table-empty">无数据</td></tr>';
+        }
+
+        async function backupNow() {
+            const msg = document.getElementById('backup-message');
+            msg.classList.add('hidden');
+            const data = await AAPI.post('/admin/api/backup');
+            if (data.success) {
+                msg.textContent = `备份成功：${escapeHtml(data.filename)}`;
+                msg.className = 'admin-message success';
+                await loadBackups();
+            } else {
+                msg.textContent = data.error || '备份失败';
+                msg.className = 'admin-message error';
+            }
+            msg.classList.remove('hidden');
+        }
+
+        async function loadBackups() {
+            const data = await AAPI.get('/admin/api/backups');
+            const el = document.getElementById('backups-list');
+            if (!data.success) {
+                el.innerHTML = '<div class="admin-empty">加载失败</div>';
+                return;
+            }
+            const backups = data.backups || [];
+            if (backups.length === 0) {
+                el.innerHTML = '<div class="admin-empty">暂无备份</div>';
+                return;
+            }
+            el.innerHTML = backups.map(b => `
+                <div class="admin-data-item">
+                    <div class="admin-data-main">
+                        <span class="admin-data-title">${escapeHtml(b.name)}</span>
+                        <span class="admin-data-sub">${formatBytes(b.size)} · ${formatTime(b.created_at)}</span>
+                    </div>
+                    <a class="admin-link" href="/api/download?path=backups/${encodeURIComponent(b.name)}" target="_blank">下载</a>
+                </div>
+            `).join('');
+        }
+
+        init();
+    </script>
+</body>
+</html>

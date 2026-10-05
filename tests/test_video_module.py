@@ -109,7 +109,6 @@ def main():
 
     try:
         print("1. 未登录拦截")
-        check("未登录访问 /video/ 跳回主页", make_request("/video/")[0] in (302, 303), make_request("/video/")[0])
         check("未登录访问状态接口被拒", make_request("/video/api/status")[0] == 401)
 
         status, _, headers = make_request("/api/login", "POST", {"uid": "admin", "password": "129107"})
@@ -140,13 +139,17 @@ def main():
         check("白名单包含所选挂载点", mount in (saved.get("allowedDirs") or []), str(saved))
         check("白名单保留既有授权项", "O:/" in (saved.get("allowedDirs") or []), str(saved))
 
-        print("4. 页面与静态资源")
-        status, text, _ = make_request("/video/", cookie=cookie)
-        check("/video/ 页面可访问", status == 200 and "vd-frame" in text, f"got {status}")
-        for asset in ("/static/video/video.js", "/static/video/video.css"):
+        print("4. 主页模块与静态资源")
+        status, text, _ = make_request("/static/components/video.html", cookie=cookie)
+        check("视频模块片段可访问", status == 200 and "vd-frame" in text, f"got {status}")
+        for asset in ("/static/components/video.js", "/static/components/video.css"):
             status, _, _ = make_request(asset, cookie=cookie)
             check(f"{asset} 可访问", status == 200, f"got {status}")
-        status, _, _ = make_request("/static/video/../server.py", cookie=cookie)
+        status, _, _ = make_request("/", cookie=cookie)
+        check("主页含模块目录入口", status == 200, f"got {status}")
+        status, _, headers = make_request("/video/", cookie=cookie)
+        check("旧独立地址跳回主页", status in (302, 303), f"got {status}")
+        status, _, _ = make_request("/static/components/../server.py", cookie=cookie)
         check("目录穿越被挡", status in (403, 404), f"got {status}")
 
         print("5. 真实拉起模块服务")
@@ -160,12 +163,18 @@ def main():
             status, text, _ = make_request("/video/api/status", cookie=cookie)
             data = json_body(text)
             check("状态为运行中", data.get("running") is True, str(data)[:200])
-            check("标记为自持实例", data.get("owned") is True, str(data)[:200])
             check("端口一致", data.get("port") == port, f"{data.get('port')} vs {port}")
             check("运行目录未越界", same_path(data.get("dir"), mount), str(data.get("dir")))
-            check("停止成功", json_body(make_request("/video/api/stop", "POST", {}, cookie=cookie)[1]).get("success") is True)
-            status, text, _ = make_request("/video/api/status", cookie=cookie)
-            check("停止后未运行", json_body(text).get("running") is False, str(json_body(text))[:200])
+            if data.get("owned"):
+                check("停止成功", json_body(make_request("/video/api/stop", "POST", {}, cookie=cookie)[1]).get("success") is True)
+                status, text, _ = make_request("/video/api/status", cookie=cookie)
+                check("停止后未运行", json_body(text).get("running") is False, str(json_body(text))[:200])
+            else:
+                # 已有外部启动的实例：不接管、不停止，只确认能识别并复用
+                print("  [SKIP] 端口上已有外部实例，跳过停止相关断言（不干扰用户进程）")
+                status, text, _ = make_request("/video/api/stop", "POST", {}, cookie=cookie)
+                result = json_body(text)
+                check("拒绝停止外部实例", result.get("success") is False, str(result)[:160])
 
         print("6. 游客拦截")
         config.set("anonymous", "enabled", "true")

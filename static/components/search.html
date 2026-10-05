@@ -1,0 +1,49 @@
+<link rel="stylesheet" href="/static/components/search.css">
+
+<section class="search-card card">
+    <div class="search-box">
+        <img class="search-icon" src="/static/images/icon.ico" alt="我的书页" draggable="false">
+        <input type="text" id="search-input" class="search-input" placeholder="输入搜索内容" autocomplete="off">
+        <button type="button" id="search-clear" class="search-clear hidden" title="清空">×</button>
+        <div class="search-engine-select" id="search-engine-select">
+            <span id="search-engine-name">必应</span>
+            <span class="search-engine-arrow">▾</span>
+        </div>
+        <button type="button" id="search-submit-mobile" class="search-submit-mobile">搜索</button>
+    </div>
+    <div id="search-engine-menu" class="search-engine-menu hidden">
+        <div class="search-engine-list" id="search-engine-list"></div>
+        <div class="search-engine-menu-footer">
+            <div class="search-engine-menu-item" data-action="manage">管理搜索引擎</div>
+        </div>
+    </div>
+</section>
+
+<!-- Search engine management modal -->
+<div id="search-engine-modal" class="modal hidden">
+    <div class="modal-content card">
+        <div class="modal-header">
+            <h2>管理搜索引擎</h2>
+            <button type="button" id="btn-close-search-engine-modal" class="modal-close">×</button>
+        </div>
+        <div class="search-engine-modal-body">
+            <div id="search-engine-form" class="search-engine-form hidden">
+                <input type="hidden" id="search-engine-form-id">
+                <label>名称</label>
+                <input type="text" id="search-engine-form-name" placeholder="例如：必应">
+                <label>快捷方式（可选）</label>
+                <input type="text" id="search-engine-form-keyword" placeholder="例如：bing.com">
+                <label>以 %s 代替查询的 URL</label>
+                <input type="text" id="search-engine-form-url" placeholder="https://www.bing.com/search?q=%s">
+                <div class="form-actions">
+                    <button type="button" id="btn-cancel-search-engine-form">取消</button>
+                    <button type="button" id="btn-save-search-engine-form">保存</button>
+                </div>
+            </div>
+            <div id="search-engine-list-modal" class="search-engine-list-modal"></div>
+            <button type="button" id="btn-add-search-engine" class="btn-add-search-engine">+ 添加搜索引擎</button>
+        </div>
+    </div>
+</div>
+
+<script src="/static/components/search.js"></script>

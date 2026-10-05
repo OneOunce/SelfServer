@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>用户详情 - 我的书页</title>
+    <link rel="icon" href="/static/favicon.ico">
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <div class="admin-container">
+        <nav id="admin-nav" class="admin-nav"></nav>
+
+        <div class="admin-body">
+            <div class="admin-header-row">
+                <h1 class="admin-title">用户详情</h1>
+                <a class="admin-link" href="users.html">← 返回用户列表</a>
+            </div>
+
+            <div id="user-info" class="admin-user-info">加载中...</div>
+
+            <div class="admin-section">
+                <h2>挂载点分配</h2>
+                <p class="admin-hint">从全局挂载点池中勾选该用户可访问的挂载点。</p>
+                <div id="mounts-form" class="admin-mounts-form">加载中...</div>
+                <div class="admin-actions">
+                    <button id="btn-save-mounts" type="button">保存挂载点</button>
+                </div>
+            </div>
+
+            <div class="admin-section">
+                <h2>书签列表</h2>
+                <div id="bookmarks-list" class="admin-data-list">加载中...</div>
+            </div>
+
+            <div class="admin-section">
+                <h2>动态列表</h2>
+                <div id="posts-list" class="admin-data-list">加载中...</div>
+            </div>
+        </div>
+    </div>
+
+    <script src="admin.js"></script>
+    <script>
+        const targetUid = getUrlParam('uid');
+        let currentUser = null;
+        let globalMounts = {};
+        let userMounts = {};
+
+        async function init() {
+            if (!await checkAdmin()) return;
+            if (!targetUid) {
+                window.location.href = 'users.html';
+                return;
+            }
+            renderAdminNav();
+            setNavActive('nav-users');
+            await loadUser();
+            await loadBookmarks();
+            await loadPosts();
+        }
+
+        async function loadUser() {
+            const data = await AAPI.get(`/admin/api/users/${encodeURIComponent(targetUid)}`);
+            if (!data.success) {
+                alert(data.error || '加载失败');
+                window.location.href = 'users.html';
+                return;
+            }
+            currentUser = data.user;
+            globalMounts = data.global_mount_points || {};
+            userMounts = data.mount_points || {};
+            renderUserInfo();
+            renderMountsForm();
+        }
+
+        function renderUserInfo() {
+            const el = document.getElementById('user-info');
+            const u = currentUser;
+            const avatar = u.avatar ? `<img class="admin-avatar-large" src="${escapeHtml(u.avatar)}" alt="">` : `<div class="admin-avatar-fallback large">${escapeHtml((u.username || '?').charAt(0))}</div>`;
+            el.innerHTML = `
+                <div class="admin-user-info-card">
+                    ${avatar}
+                    <div class="admin-user-meta">
+                        <div class="admin-user-name">${escapeHtml(u.username || '')}</div>
+                        <div class="admin-user-id">UID: ${escapeHtml(u.uid)}</div>
+                        ${u.bio ? `<div class="admin-user-bio">${escapeHtml(u.bio)}</div>` : ''}
+                        <div class="admin-user-times">
+                            <span>注册时间：${formatTime(u.created_at)}</span>
+                            <span>更新时间：${formatTime(u.updated_at)}</span>
+                        </div>
+                    </div>
+                </div>
+            `;
+        }
+
+        function renderMountsForm() {
+            const el = document.getElementById('mounts-form');
+            const entries = Object.entries(globalMounts);
+            if (entries.length === 0) {
+                el.innerHTML = '<div class="admin-empty">暂无全局挂载点，请通过服务端 GUI 配置。</div>';
+                return;
+            }
+            el.innerHTML = entries.map(([name, path]) => {
+                const checked = name in userMounts ? 'checked' : '';
+                return `
+                    <label class="admin-mount-checkbox">
+                        <input type="checkbox" name="mount" value="${escapeHtml(name)}" data-path="${escapeHtml(path)}" ${checked}>
+                        <span class="mount-check-label">
+                            <strong>${escapeHtml(name)}</strong>
+                            <span class="mount-check-path">${escapeHtml(path)}</span>
+                        </span>
+                    </label>
+                `;
+            }).join('');
+            document.getElementById('btn-save-mounts').onclick = saveMounts;
+        }
+
+        async function saveMounts() {
+            const selected = {};
+            document.querySelectorAll('input[name="mount"]:checked').forEach(cb => {
+                selected[cb.value] = cb.dataset.path;
+            });
+            const data = await AAPI.put(`/admin/api/users/${encodeURIComponent(targetUid)}/mounts`, { mounts: selected });
+            if (data.success) {
+                alert('挂载点已保存');
+                userMounts = selected;
+            } else {
+                alert(data.error || '保存失败');
+            }
+        }
+
+        async function loadBookmarks() {
+            const data = await AAPI.get(`/admin/api/users/${encodeURIComponent(targetUid)}/bookmarks`);
+            const el = document.getElementById('bookmarks-list');
+            if (!data.success) {
+                el.innerHTML = '<div class="admin-empty">加载失败</div>';
+                return;
+            }
+            const bookmarks = data.bookmarks || [];
+            const folders = data.folders || [];
+            const folderMap = {};
+            folders.forEach(f => folderMap[f.id] = f.name);
+            if (bookmarks.length === 0) {
+                el.innerHTML = '<div class="admin-empty">暂无书签</div>';
+                return;
+            }
+            el.innerHTML = bookmarks.map(b => `
+                <div class="admin-data-item">
+                    <div class="admin-data-main">
+                        <span class="admin-data-title">${escapeHtml(b.title || '')}</span>
+                        <span class="admin-data-sub">${escapeHtml(b.url || '')}</span>
+                        ${b.folder_id ? `<span class="admin-data-tag">文件夹：${escapeHtml(folderMap[b.folder_id] || '未知')}</span>` : ''}
+                    </div>
+                    <button class="admin-link danger" onclick="deleteBookmark(${b.id})">删除</button>
+                </div>
+            `).join('');
+        }
+
+        async function loadPosts() {
+            const data = await AAPI.get(`/admin/api/users/${encodeURIComponent(targetUid)}/posts`);
+            const el = document.getElementById('posts-list');
+            if (!data.success) {
+                el.innerHTML = '<div class="admin-empty">加载失败</div>';
+                return;
+            }
+            const posts = data.posts || [];
+            if (posts.length === 0) {
+                el.innerHTML = '<div class="admin-empty">暂无动态</div>';
+                return;
+            }
+            el.innerHTML = posts.map(p => {
+                const text = (p.content || '').replace(/<[^>]+>/g, '').slice(0, 80) || '(无文本内容)';
+                return `
+                    <div class="admin-data-item">
+                        <div class="admin-data-main">
+                            <span class="admin-data-title">${escapeHtml(text)}</span>
+                            <span class="admin-data-sub">发布时间：${formatTime(p.created_at)} · 更新时间：${formatTime(p.updated_at)}</span>
+                        </div>
+                        <button class="admin-link danger" onclick="deletePost(${p.id})">删除</button>
+                    </div>
+                `;
+            }).join('');
+        }
+
+        async function deleteBookmark(bid) {
+            const data = await AAPI.del(`/admin/api/users/${encodeURIComponent(targetUid)}/bookmarks/${bid}`);
+            if (data.success) {
+                await loadBookmarks();
+            } else {
+                alert(data.error || '删除失败');
+            }
+        }
+
+        async function deletePost(pid) {
+            const data = await AAPI.del(`/admin/api/users/${encodeURIComponent(targetUid)}/posts/${pid}`);
+            if (data.success) {
+                await loadPosts();
+            } else {
+                alert(data.error || '删除失败');
+            }
+        }
+
+        init();
+    </script>
+</body>
+</html>

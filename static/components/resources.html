@@ -1,0 +1,26 @@
+<link rel="stylesheet" href="/static/components/resources.css">
+<script src="/static/components/resources.js"></script>
+
+<section class="resources-card card hidden" id="resources-card">
+    <div class="resources-toolbar section-header">
+        <span class="resources-title section-title">资源</span>
+        <div class="resources-actions">
+            <label class="btn-upload" title="上传文件到服务器 upload 目录">
+                <input type="file" id="resources-upload-input" multiple style="display:none">
+                <span>上传文件</span>
+            </label>
+            <label class="btn-upload" title="上传文件夹到服务器 upload 目录">
+                <input type="file" id="resources-folder-upload-input" webkitdirectory directory style="display:none">
+                <span>上传文件夹</span>
+            </label>
+            <span id="resources-upload-status" class="upload-status"></span>
+        </div>
+    </div>
+    <div class="resources-body">
+        <div class="resources-grid" id="resources-grid"></div>
+        <div id="resources-empty" class="resources-empty hidden">
+            <div class="resources-empty-icon">📂</div>
+            <div>暂无可用挂载点</div>
+        </div>
+    </div>
+</section>

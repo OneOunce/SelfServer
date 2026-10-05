@@ -1,24 +1,7 @@
-<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>视频下载 - 我的书页</title>
-    <link rel="icon" href="/static/favicon.ico">
-    <link rel="stylesheet" href="/static/style.css">
-    <link rel="stylesheet" href="/static/video/video.css">
-</head>
-<body class="video-body">
-    <div class="video-page">
-        <header class="video-header">
-            <div class="video-header-left">
-                <h1>视频下载</h1>
-                <span class="video-header-sub">粘贴链接即可下载到本地目录</span>
-            </div>
-            <a class="video-home-link" href="/">返回主页</a>
-        </header>
+<link rel="stylesheet" href="/static/components/video.css">
+<script src="/static/components/video.js"></script>
 
-        <section class="video-bar">
+<section class="video-bar">
             <div class="video-status">
                 <span class="vd-dot" id="vd-dot"></span>
                 <span class="vd-status-text" id="vd-status-text">正在检查状态…</span>
@@ -59,9 +42,4 @@
             </div>
         </main>
 
-        <div class="vd-toast" id="vd-toast"></div>
-    </div>
-
-    <script src="/static/video/video.js"></script>
-</body>
-</html>
+<div class="vd-toast" id="vd-toast"></div>

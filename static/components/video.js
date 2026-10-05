@@ -1,6 +1,9 @@
-/** 视频下载页：状态轮询、启停、目录选择与下载器界面嵌入。 */
-
-(function() {
+/**
+ * 主页「下载视频」模块：服务状态、启停、目录选择与下载器界面嵌入。
+ * 由 app.js 在该模块被切换到前台时调用 activate()，切到后台时调用 deactivate() 停掉轮询。
+ * 依赖 app.js 定义的全局 API 对象。
+ */
+window.VideoModule = (function() {
     'use strict';
 
     const POLL_READY_MS = 2000;
@@ -34,38 +37,12 @@
     let toastTimer = null;
     let busy = false;
 
-    const VAPI = {
-        async request(method, path, body) {
-            const opts = { method, headers: {}, credentials: 'same-origin' };
-            if (body) {
-                opts.headers['Content-Type'] = 'application/json';
-                opts.body = JSON.stringify(body);
-            }
-            const res = await fetch(path, opts);
-            const data = await res.json().catch(() => ({}));
-            data._status = res.status;
-            return data;
-        },
-        get: (path) => VAPI.request('GET', path),
-        post: (path, body) => VAPI.request('POST', path, body),
-    };
+    const VAPI = window.API;
 
     function escapeHtml(text) {
         return String(text == null ? '' : text).replace(/[&<>"']/g, c => (
             { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
         ));
-    }
-
-    async function ensureLogin() {
-        const me = await VAPI.get('/api/me').catch(() => null);
-        if (!me || !me.success || !me.user || me.user.is_guest) {
-            document.body.innerHTML =
-                '<div style="padding:60px;text-align:center;color:#6e6e73;font:14px sans-serif">'
-                + '需要登录后才能使用视频下载。<br><br>'
-                + '<a href="/" style="color:#0071e3">返回主页</a></div>';
-            return false;
-        }
-        return true;
     }
 
     function toast(message, isError) {
@@ -183,6 +160,7 @@
 
     async function refreshStatus() {
         if (busy) { schedulePoll(POLL_READY_MS); return; }
+        if (document.hidden) { schedulePoll(POLL_IDLE_MS); return; }
         const data = await VAPI.get('/video/api/status').catch(() => null);
         if (!data || !data.success) {
             setDot('error');
@@ -244,34 +222,34 @@
         await refreshStatus();
     }
 
-    async function init() {
+    let bound = false;
+
+    /** 模块切到后台：停掉轮询，避免在其它模块时也去探测端口。 */
+    function deactivate() {
+        clearTimeout(pollTimer);
+    }
+
+    /** 模块被切换到前台：首次绑定事件并拉取状态。 */
+    async function activate() {
         for (const [key, id] of Object.entries(IDS)) {
             el[key] = document.getElementById(id);
         }
-        if (!await ensureLogin()) return;
-
-        el.start.addEventListener('click', start);
-        el.guideStart.addEventListener('click', start);
-        el.stop.addEventListener('click', stop);
-        el.refreshBtn.addEventListener('click', () => { clearTimeout(pollTimer); refreshStatus(); });
-        el.dir.addEventListener('change', changeDir);
-        el.frame.addEventListener('load', () => el.frameLoading.classList.add('is-hidden'));
-        el.frame.addEventListener('error', () => {
-            el.frameLoading.classList.remove('is-hidden');
-            el.frameLoading.lastElementChild.textContent = '下载器界面载入失败，请点「刷新」重试';
-        });
-
-        // 切到后台时停轮询，回到前台立即刷新，避免无意义的端口探测
-        document.addEventListener('visibilitychange', () => {
-            if (document.hidden) {
-                clearTimeout(pollTimer);
-            } else {
-                refreshStatus();
-            }
-        });
-
+        if (!el.start) return;
+        if (!bound) {
+            bound = true;
+            el.start.addEventListener('click', start);
+            el.guideStart.addEventListener('click', start);
+            el.stop.addEventListener('click', stop);
+            el.refreshBtn.addEventListener('click', () => { clearTimeout(pollTimer); refreshStatus(); });
+            el.dir.addEventListener('change', changeDir);
+            el.frame.addEventListener('load', () => el.frameLoading.classList.add('is-hidden'));
+            el.frame.addEventListener('error', () => {
+                el.frameLoading.classList.remove('is-hidden');
+                el.frameLoading.lastElementChild.textContent = '下载器界面载入失败，请点「刷新」重试';
+            });
+        }
         await refreshStatus();
     }
 
-    document.addEventListener('DOMContentLoaded', init);
+    return { activate, deactivate };
 })();
