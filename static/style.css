@@ -450,6 +450,8 @@ button:hover { opacity: 0.9; }
     box-shadow: 0 4px 16px rgba(0, 0, 0, .08);
 }
 .module-rail.is-auto-collapsed:hover { width: 164px; }
+/* 手动收起与自动收起保持同宽，避免两种收起态宽度不一致 */
+.module-rail:not(.is-expanded):not(.is-auto-collapsed) { width: 52px; }
 
 /* 面板内右键菜单：承载自动跟随这类不常用开关 */
 .module-menu {

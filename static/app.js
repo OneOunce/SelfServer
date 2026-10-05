@@ -32,6 +32,9 @@ function formatPostTime(ts) {
 }
 
 
+const MODULE_AUTO_FOLLOW_KEY = 'selfserver.module.autofollow';
+const MODULE_EXPANDED_KEY = 'selfserver.module.expanded';
+
 const app = {
     user: null,
     coverExpanded: false,
@@ -317,10 +320,12 @@ const app = {
         this.moduleMenu = document.getElementById('module-menu');
         if (!this.moduleRail || !this.moduleGrid) return;
 
-        this.moduleAutoFollow = true;   // 是否跟随滚动自动收起/展开
+        this.moduleAutoFollow = this._readModuleFlag(MODULE_AUTO_FOLLOW_KEY, true);
         this.moduleNarrow = window.innerWidth <= 900;
-        // 窄屏面板是底部标签栏，收起时整条隐藏，因此默认收起；宽屏默认展开
-        this.moduleExpanded = !this.moduleNarrow;
+        // 窄屏面板是底部标签栏，收起时整条隐藏；宽屏默认展开。
+        // 已存过则沿用用户上次的收放选择。
+        const savedExpanded = this._readModuleFlag(MODULE_EXPANDED_KEY, null);
+        this.moduleExpanded = savedExpanded === null ? !this.moduleNarrow : savedExpanded;
         this.moduleScrollTimer = null;
 
         this.moduleGrid.onclick = (e) => {
@@ -366,13 +371,12 @@ const app = {
             }, 420);
         }, { passive: true });
 
-        // 跨越窄屏断点时重置为该形态下的默认状态
+        // 跨越窄屏断点：只补默认形态，不动用户已有的偏好
         window.addEventListener('resize', () => {
             const narrow = window.innerWidth <= 900;
             if (narrow === this.moduleNarrow) return;
             this.moduleNarrow = narrow;
-            this.moduleExpanded = !narrow;
-            this.moduleAutoFollow = true;
+            if (savedExpanded === null) this.moduleExpanded = !narrow;
             this._syncRail();
         });
     },
@@ -435,7 +439,18 @@ const app = {
         this.moduleRail.classList.toggle('is-scroll-hidden', hidden);
     },
 
-    /** 同步导航栏的展开状态与按钮文案。 */
+    /** 读取持久化的开关值；fallback 为 null 表示「尚未设置过」。 */
+    _readModuleFlag(key, fallback) {
+        try {
+            const raw = localStorage.getItem(key);
+            if (raw === null || raw === undefined) return fallback;
+            return raw === '1';
+        } catch (e) {
+            return fallback;
+        }
+    },
+
+    /** 同步导航栏的展开状态与按钮文案，并把状态持久化。 */
     _syncRail() {
         if (!this.moduleRail) return;
         const expanded = this.moduleExpanded;
@@ -449,6 +464,11 @@ const app = {
         // 窄屏展开时才需要给主体留出底部空间
         const mainView = document.getElementById('main-view');
         if (mainView) mainView.classList.toggle('has-module-rail', this.moduleNarrow && expanded);
+        // 所有状态变更都汇聚到这里，顺带落盘
+        try {
+            localStorage.setItem(MODULE_AUTO_FOLLOW_KEY, this.moduleAutoFollow ? '1' : '0');
+            localStorage.setItem(MODULE_EXPANDED_KEY, expanded ? '1' : '0');
+        } catch (e) { /* 隐私模式下忽略 */ }
     },
 
     moduleList() {
