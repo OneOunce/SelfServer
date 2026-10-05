@@ -6,8 +6,9 @@
         <span class="bookmarks-title section-title">书签</span>
         <span class="bookmarks-collapse-toggle" title="点击收起/展开全部书签">▾</span>
         <div class="bookmarks-actions">
+            <button id="btn-toggle-bookmark-view" class="bookmark-view-btn" title="切换书签显示方式">▦ 标签</button>
             <div class="bookmark-import-dropdown">
-                <button id="btn-import-bookmarks">O 导入 ▾</button>
+                <button id="btn-import-bookmarks">▾ 导入</button>
                 <div id="bookmark-import-menu" class="bookmark-import-menu hidden">
                     <div class="import-menu-item" data-action="one-click">一键导入</div>
                     <div class="import-menu-item" data-action="html">HTML 导入</div>
@@ -19,6 +20,12 @@
         </div>
     </div>
     <div id="bookmarks-tree" class="bookmarks-tree"></div>
+
+    <!-- 列表视图：左侧文件夹，右侧所选文件夹内的书签（浏览器书签管理器布局） -->
+    <div id="bookmarks-list" class="bookmarks-list hidden">
+        <nav class="bookmark-folder-nav" id="bookmark-folder-nav" aria-label="书签文件夹"></nav>
+        <div class="bookmark-list-panel" id="bookmark-list-panel"></div>
+    </div>
 </section>
 
 <!-- Bookmark import modal -->

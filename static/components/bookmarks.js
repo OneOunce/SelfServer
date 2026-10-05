@@ -1,4 +1,5 @@
 const BOOKMARKS_COLLAPSE_KEY = 'selfserver.bookmarks.collapsed';
+const BOOKMARKS_VIEW_KEY = 'selfserver.bookmarks.view';
 
 class BookmarksManager {
     constructor(app) {
@@ -13,6 +14,8 @@ class BookmarksManager {
         this.bookmarkIconPath = '';
         this.bookmarkIconDefaultUrl = '';
         this.bookmarkIconFile = null;
+        this.bookmarkView = 'grid';
+        this.listFolderId = null;
         this._bindEvents();
     }
 
@@ -20,6 +23,12 @@ class BookmarksManager {
         const data = await API.get('/api/bookmarks');
         this.bookmarks = data.bookmarks || [];
         this.folders = data.folders || [];
+        try {
+            this.bookmarkView = localStorage.getItem(BOOKMARKS_VIEW_KEY) === 'list' ? 'list' : 'grid';
+        } catch (e) {
+            this.bookmarkView = 'grid';
+        }
+        this._syncViewButton();
         this.render();
         this._restoreCollapseState();
     }
@@ -30,7 +39,15 @@ class BookmarksManager {
     }
 
     render() {
-        const container = document.getElementById('bookmarks-tree');
+        const tree = document.getElementById('bookmarks-tree');
+        const list = document.getElementById('bookmarks-list');
+        if (tree) tree.hidden = this.bookmarkView === 'list';
+        if (list) list.hidden = this.bookmarkView !== 'list';
+        if (this.bookmarkView === 'list') {
+            this.renderListView();
+            return;
+        }
+        const container = tree;
         if (!container) return;
         container.innerHTML = '';
         const mainId = this.mainFolderId();
@@ -55,6 +72,154 @@ class BookmarksManager {
                 container.appendChild(this.renderBookmarkItem(item.data, mainId));
             }
         });
+    }
+
+    /** 取得切换按钮；HTML 若是旧版缓存则就地补一个，避免功能整体失效。 */
+    _ensureViewButton() {
+        let btn = document.getElementById('btn-toggle-bookmark-view');
+        if (btn) return btn;
+        const actions = document.querySelector('.bookmarks-actions');
+        if (!actions) return null;
+        btn = document.createElement('button');
+        btn.id = 'btn-toggle-bookmark-view';
+        btn.className = 'bookmark-view-btn';
+        actions.insertBefore(btn, actions.firstChild);
+        return btn;
+    }
+
+    /** 切换书签显示形态：grid=标签墙，list=浏览器书签列表。状态持久化。 */
+
+    setBookmarkView(view) {
+        this.bookmarkView = view === 'list' ? 'list' : 'grid';
+        try { localStorage.setItem(BOOKMARKS_VIEW_KEY, this.bookmarkView); } catch (e) { /* ignore */ }
+        this._syncViewButton();
+        this.render();
+    }
+
+    /** 切换按钮显示当前所处的形态，悬停提示写明点后会变成什么。 */
+    _syncViewButton() {
+        const btn = document.getElementById('btn-toggle-bookmark-view');
+        if (!btn) return;
+        const isList = this.bookmarkView === 'list';
+        btn.textContent = isList ? '▤ 列表' : '▦ 标签';
+        btn.title = isList ? '切换为标签墙视图' : '切换为书签列表视图';
+    }
+
+    /** 列表视图：左栏文件夹树，右栏所选文件夹内的书签。 */
+    renderListView() {
+        // 容器在 JS 里兜底创建：组件 HTML 可能被浏览器缓存成旧版（没有这段结构），
+        // 若只依赖 HTML 里的静态节点，缓存不一致时列表就会整块空白
+        const tree = document.getElementById('bookmarks-tree');
+        let list = document.getElementById('bookmarks-list');
+        if (!list) {
+            list = document.createElement('div');
+            list.id = 'bookmarks-list';
+            list.className = 'bookmarks-list';
+            if (tree && tree.parentNode) tree.parentNode.insertBefore(list, tree.nextSibling);
+        }
+        let nav = list.querySelector('.bookmark-folder-nav');
+        if (!nav) {
+            nav = document.createElement('nav');
+            nav.className = 'bookmark-folder-nav';
+            list.appendChild(nav);
+        }
+        let panel = list.querySelector('.bookmark-list-panel');
+        if (!panel) {
+            panel = document.createElement('div');
+            panel.className = 'bookmark-list-panel';
+            list.appendChild(panel);
+        }
+        nav.innerHTML = '';
+        panel.innerHTML = '';
+
+        const mainId = this.mainFolderId();
+        // 选中的文件夹失效（被删除）时回落到主文件夹
+        if (!this.listFolderId || !this.folders.some(f => f.id === this.listFolderId)) {
+            this.listFolderId = mainId;
+        }
+
+        const buildNav = (parentId, depth) => {
+            this.folders
+                .filter(f => f.parent_id === parentId && f.id !== mainId)
+                .sort((a, b) => (a.display_order !== undefined ? a.display_order : a.sort_order || 0)
+                    - (b.display_order !== undefined ? b.display_order : b.sort_order || 0))
+                .forEach(folder => {
+                    const item = document.createElement('div');
+                    item.className = 'bookmark-nav-item' + (folder.id === this.listFolderId ? ' is-active' : '');
+                    item.style.paddingLeft = (10 + depth * 14) + 'px';
+                    item.innerHTML = `<span class="bookmark-nav-icon">📁</span>`
+                        + `<span class="bookmark-nav-name">${this.app.escapeHtml(folder.name)}</span>`;
+                    item.onclick = () => {
+                        this.listFolderId = folder.id;
+                        this.renderListView();
+                    };
+                    item.oncontextmenu = (e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        this.showFolderContextMenu(e, folder);
+                    };
+                    nav.appendChild(item);
+                    buildNav(folder.id, depth + 1);
+                });
+        };
+
+        // 根节点代表主文件夹（顶层书签）
+        const rootItem = document.createElement('div');
+        rootItem.className = 'bookmark-nav-item' + (this.listFolderId === mainId ? ' is-active' : '');
+        rootItem.innerHTML = '<span class="bookmark-nav-icon">🔖</span><span class="bookmark-nav-name">书签</span>';
+        rootItem.onclick = () => { this.listFolderId = mainId; this.renderListView(); };
+        nav.appendChild(rootItem);
+        buildNav(mainId, 0);
+
+        if (!this.folders.some(f => f.parent_id === mainId && f.id !== mainId)) {
+            const hint = document.createElement('div');
+            hint.className = 'bookmark-nav-empty';
+            hint.textContent = '暂无子文件夹';
+            nav.appendChild(hint);
+        }
+
+        const current = this.folders.find(f => f.id === this.listFolderId);
+        const bookmarks = this.bookmarks
+            .filter(b => b.folder_id === this.listFolderId)
+            .sort((a, b) => (a.display_order ?? a.sort_order ?? 0) - (b.display_order ?? b.sort_order ?? 0));
+
+        if (!bookmarks.length) {
+            const empty = document.createElement('div');
+            empty.className = 'bookmark-list-empty';
+            empty.textContent = current ? '该文件夹下暂无书签' : '暂无书签';
+            panel.appendChild(empty);
+            return;
+        }
+
+        bookmarks.forEach(b => panel.appendChild(this.renderListItem(b)));
+    }
+
+    /** 列表视图的单行书签，样式与标签墙不同但行为一致。 */
+    renderListItem(bookmark) {
+        const el = document.createElement('a');
+        el.className = 'bookmark-list-item';
+        el.href = bookmark.url;
+        el.target = '_blank';
+        el.dataset.bookmarkId = bookmark.id;
+
+        const icon = document.createElement('img');
+        icon.src = bookmark.icon || `/api/favicon?url=${encodeURIComponent(bookmark.url)}`;
+        icon.onerror = () => { icon.style.visibility = 'hidden'; };
+        icon.alt = '';
+        const name = document.createElement('span');
+        name.className = 'bookmark-list-name';
+        name.textContent = bookmark.title;
+        const url = document.createElement('span');
+        url.className = 'bookmark-list-url';
+        url.textContent = bookmark.url;
+        el.append(icon, name, url);
+
+        el.oncontextmenu = (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            this.showBookmarkContextMenu(e, bookmark);
+        };
+        return el;
     }
 
     getMixedBookmarkItems(parentId) {
@@ -920,6 +1085,9 @@ class BookmarksManager {
         if (addBookmarkBtn) addBookmarkBtn.onclick = () => this.openBookmarkModal();
         if (addFolderBtn) addFolderBtn.onclick = () => this.openFolderModal();
         if (editBookmarksBtn) editBookmarksBtn.onclick = () => this.toggleEditBookmarks();
+
+        const viewBtn = this._ensureViewButton();
+        if (viewBtn) viewBtn.onclick = () => this.setBookmarkView(this.bookmarkView === 'list' ? 'grid' : 'list');
 
         const bookmarksTitle = document.querySelector('.bookmarks-title');
         if (bookmarksTitle) {
