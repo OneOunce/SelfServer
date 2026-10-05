@@ -102,7 +102,8 @@ yt-dlp 报 `Could not copy Chrome cookie database`（该模式已被 `cookieRead
 
 - 宿主 `video_module/manager.py` 启动时注入三个变量：
   - `SELF_BIND_HOST`：GUI 的 `[server] host`
-  - `SELF_ALLOWED_HOSTS`：本机地址始终允许；host 为 `0.0.0.0` / 空时追加局域网 IP；
+  - `SELF_ALLOWED_HOSTS`：本机地址始终允许；host 为 `0.0.0.0` / 空时追加**本机所有网卡地址**
+    （原先只取默认路由那一块，多网卡机器上客户端用另一块网卡地址访问主页会被判 403）；
     host 是具体 IP 时只追加该 IP
   - `SELF_ALLOWED_ORIGINS`：按 GUI 端口生成的来源列表（IPv6 自动加方括号）
 - 模块侧 `isAllowedHost()` 按注入名单判主机名（IPv6 去方括号比较）；
@@ -110,10 +111,15 @@ yt-dlp 报 `Could not copy Chrome cookie database`（该模式已被 `cookieRead
   （用户「新标签打开本工具页面」时 Origin 就是它自己，精名单会误杀）
 - `server.listen(port, bindHost)`：`0.0.0.0` 对外监听，`127.0.0.1` 只听本机
 - 未注入时保持上游行为（仅本机），脱离宿主独立运行不受影响
+- 宿主前端 `static/components/video.js` 的内嵌地址用 `location.hostname` 拼，不能写死
+  `127.0.0.1`：局域网终端访问主页时 `127.0.0.1` 指的是**那台设备自己**，iframe 必然连不上
 - POST 的跨站防护改为只依赖 **Origin 白名单 + 每进程 token**，不再要求
   `Sec-Fetch-Site: same-origin`：宿主嵌在页面内（同机不同端口、甚至局域网 IP）时该头是
   `same-site` / `cross-site`，要求 same-origin 会把合法请求全部拒掉。token 只存在于本工具
   自己的页面里，外部站点拿不到，防护强度不变
+
+⚠️ 局域网访问还需要操作系统放行入站端口（Windows 防火墙）。下载器端口在 3210-3219，
+需为 `node.exe` 放行该端口段，否则本机能开、其他终端连不上。
 
 ⚠️ 安全提醒：GUI 设为 `0.0.0.0` 时本工具也会对局域网开放，而它自身没有登录校验。
 需要仅本机时把 GUI 的服务地址改回 `127.0.0.1`。
