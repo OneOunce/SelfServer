@@ -13,8 +13,8 @@ const out = path.join(temp, 'downloads');
 fs.mkdirSync(out);
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function done(job) {
-  for (let i = 0; i < 900 && job.status === 'running'; i++) await delay(100);
-  assert.notStrictEqual(job.status, 'running', 'Download test timed out');
+  for (let i = 0; i < 900 && (job.status === 'running' || job.status === 'queued'); i++) await delay(100);
+  assert.ok(job.status !== 'running' && job.status !== 'queued', 'Download test timed out');
   return job;
 }
 function generate(args) {
@@ -63,12 +63,19 @@ function generate(args) {
     assert.strictEqual(app.inspectMedia(remotePlaylist).video, false);
     await delay(100);
     assert.strictEqual(snoopRequests, 0, 'Local file inspection must not open network playlists');
-    const active = [1, 2, 3].map(i => app.newJob(origin + '/slow' + i + '.mp4', out));
-    assert.throws(() => app.newJob(origin + '/fourth.mp4', out), error => error.statusCode === 429);
+    // 并发调度：同时最多 3 个，第 4 个起进入排队而不是被拒绝；任务总数不设上限
+    const batch = [1, 2, 3, 4, 5].map(i => app.newJob(origin + '/slow' + i + '.mp4', out));
+    assert.strictEqual(batch.filter(j => j.status === 'running').length, 3, 'At most three jobs may run at the same time');
+    assert.strictEqual(batch.filter(j => j.status === 'queued').length, 2, 'Jobs beyond the parallel limit must queue instead of being rejected');
+    assert.strictEqual(app.queueDepth(), 2, 'Queued jobs must be tracked in submission order');
+    assert.deepStrictEqual(app.publicJob(batch[3]).phase, '排队中 · 第 1 位', 'The first queued job must report position 1');
+    assert.deepStrictEqual(app.publicJob(batch[4]).phase, '排队中 · 第 2 位', 'The second queued job must report position 2');
+    assert.ok(app.runningCount() <= app.MAX_PARALLEL_DOWNLOADS, 'Running jobs must never exceed the parallel limit');
     released = true; held.splice(0).forEach(send => send());
-    await Promise.all(active.map(done));
-    assert.ok(active.every(j => j.status === 'done'), JSON.stringify(active.map(j => j.err)));
-    console.log('Download integrity passed: missing HLS segment rejected; intact HLS becomes real MP4; existing file preserved; inspection cannot fetch URLs; three-job limit enforced.');
+    await Promise.all(batch.map(done));
+    assert.ok(batch.every(j => j.status === 'done'), JSON.stringify(batch.map(j => j.err)));
+    assert.strictEqual(app.queueDepth(), 0, 'The queue must drain once every job finished');
+    console.log('Download integrity passed: missing HLS segment rejected; intact HLS becomes real MP4; existing file preserved; inspection cannot fetch URLs; three jobs run in parallel while the rest queue in order.');
   } finally {
     released = true; held.splice(0).forEach(send => send());
     server.closeAllConnections();

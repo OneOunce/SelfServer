@@ -65,13 +65,93 @@ SelfServer 侧把允许的下载目录限定为该用户已有的文件挂载点
 
 `allowedDirs` 为空或缺失时行为与上游一致（不限制），以便脱离 SelfServer 独立运行时不受影响。
 
+## 改动五：抖音改用本机默认浏览器的登录态
+
+抖音已不再向未登录游客分享页内联播放数据（实测 `_ROUTER_DATA` 只有 1.4 KB 空壳，无 `play_addr`），
+上游的「游客分享页 + 隔离匿名会话」两条通道在当前环境下都会失败，因此**把登录态通道提到最前面**：
+
+- `readDefaultBrowserProgId()` 依次读三处注册表取 Windows 默认浏览器 `ProgId`
+  （`Explorer\UserChoice`、UrlAssociations 的 https/http `UserChoice`；前者在新版 Windows 上可能不存在）
+- `douyinCookieBrowsers()` 把 `ProgId` 映射成 yt-dlp 的浏览器名（`ChromeHTML`→chrome、`ChromiumHTM`→chromium、
+  `MSEdgeHTM`→edge、`FirefoxURL`→firefox …），并用已有的资料目录探测过滤掉本机没装的浏览器；
+  Firefox 额外要求存在 `cookies.sqlite`，否则 yt-dlp 只会报「找不到 cookies database」
+- 任务顺序：`runDouyinJob()` 直接以 `runYtdlpJob(job, { cookieBrowsers, startWithCookie: true })` 开始，
+  **登录态优先**；`douyinWantsCookie` 保证列表里的浏览器逐个试完
+- 兜底：登录态通道全部失败后才回落 `runDouyinVisitorJob()`（游客分享页 + 隔离匿名会话），
+  `job.douyinVisitorTried` 保证各只走一次，不循环；最终错误里附上登录态通道的原因
+- `runYtdlpJob()` 新增 `options.cookieBrowsers` / `options.startWithCookie`，把原先写死的小红书登录态列表泛化
+- 错误文案：
+  - `cookieDecryptFailed`（`Failed to decrypt with DPAPI`）→ 提示 Chrome/Edge 124+ 的 App-Bound 加密
+    yt-dlp 无法解密，改用 Firefox 登录或导出 `cookies.txt`
+  - `cookieReadFailed`（cookie 库被锁）→ 提示「完全退出本机默认浏览器」
+  - 抖音全链路失败 → 说明游客页已受限且登录态也未取到，并建议改用 MP4 直链
+
+与小红书通道一致：**只读**本机浏览器登录态，不导出、不保存、不上传 Cookie。浏览器需完全退出，否则
+yt-dlp 报 `Could not copy Chrome cookie database`（该模式已被 `cookieReadFailed` 覆盖并给出中文提示）。
+
+### 已知限制（环境相关，不是代码缺陷）
+
+新版 Chrome / Edge（124+）默认启用 App-Bound Encryption，yt-dlp 在同一账户下也会报
+`Failed to decrypt with DPAPI`（yt-dlp issue #10927）。Chromium 系的「读本机登录态」这条路在
+这类浏览器上走不通，因此下面第 改动八 提供 `cookies.txt` 作为等价替代。
+
+## 改动六：访问范围跟随宿主 GUI（不再是「仅本机」）
+
+上游定位是「本机环回单页工具」，硬编码 `server.listen(port, '127.0.0.1')`，且 Host / Origin
+只认 `localhost` / `127.0.0.1`。嵌入 SelfServer 后改为由宿主注入，**GUI 开放到哪就允许到哪**：
+
+- 宿主 `video_module/manager.py` 启动时注入三个变量：
+  - `SELF_BIND_HOST`：GUI 的 `[server] host`
+  - `SELF_ALLOWED_HOSTS`：本机地址始终允许；host 为 `0.0.0.0` / 空时追加局域网 IP；
+    host 是具体 IP 时只追加该 IP
+  - `SELF_ALLOWED_ORIGINS`：按 GUI 端口生成的来源列表（IPv6 自动加方括号）
+- 模块侧 `isAllowedHost()` 按注入名单判主机名（IPv6 去方括号比较）；
+  `isAllowedOrigin()` 先匹配注入名单，再放行**与本次请求 Host 同源**的来源
+  （用户「新标签打开本工具页面」时 Origin 就是它自己，精名单会误杀）
+- `server.listen(port, bindHost)`：`0.0.0.0` 对外监听，`127.0.0.1` 只听本机
+- 未注入时保持上游行为（仅本机），脱离宿主独立运行不受影响
+- POST 的跨站防护改为只依赖 **Origin 白名单 + 每进程 token**，不再要求
+  `Sec-Fetch-Site: same-origin`：宿主嵌在页面内（同机不同端口、甚至局域网 IP）时该头是
+  `same-site` / `cross-site`，要求 same-origin 会把合法请求全部拒掉。token 只存在于本工具
+  自己的页面里，外部站点拿不到，防护强度不变
+
+⚠️ 安全提醒：GUI 设为 `0.0.0.0` 时本工具也会对局域网开放，而它自身没有登录校验。
+需要仅本机时把 GUI 的服务地址改回 `127.0.0.1`。
+
+## 改动七：目录选择与临时目录的本机适配
+
+- `/api/pick-dir` 让 PowerShell 输出 **Base64** 再解码。PowerShell 5.1 默认按 GBK 输出，
+  中文目录名（如 `Downloads\视频素材`）被按 UTF-8 解码后会变成乱码目录，
+  乱码目录建不出来，后续任务一律报「保存目录无法写入」
+- `/api/pick-dir` 增加目录存在性校验；结尾分隔符统一去掉
+- `newJob()` 的 `mkdir` / 写探针失败时把系统错误原文带进提示，便于区分
+  「目录不存在」「权限不足」「受控文件夹访问拦截」
+- 宿主 `start()` 在 spawn 之前注入 `TEMP` / `TMP` 指向 `<模块>/bin/.tmp`。本机 `%TEMP%`
+  不可写，而注入到 node 的安全删除守卫在**进程启动时**就读走了原始 TEMP，
+  之后所有删除操作都会报 `SAFE_DELETE_BULK_GUARD_ERROR`（EPERM）；
+  模块内 JS 改 `process.env` 太晚，必须由宿主预先注入
+
+## 改动八：`cookies.txt` 登录态
+
+Chromium 系的 App-Bound 加密让 yt-dlp 读不到本机 Cookie（见改动五的已知限制），
+因此支持用户显式导出凭证：
+
+- 约定放在模块根目录 `cookies.txt`（Netscape 格式，浏览器扩展导出）
+- `hasCookieFile()` 只读前 256 字节判断格式，按 mtime 缓存结果
+- 命中时所有 yt-dlp 任务追加 `--cookies <路径>`（yt-dlp 只发送域名匹配的 Cookie）
+- 抖音链路优先使用该文件，跳过 `--cookies-from-browser` 遍历
+- `/api/config` 暴露 `cookiesFile` 供宿主界面显示
+- 工具只把路径交给 yt-dlp，不读取、不解析、不输出文件内容；`.gitignore` 已排除该文件
+
+⚠️ 该文件等同账号密码：任何拿到它的人都能以你的身份访问账号，请勿同步到网盘或转发。
+
 ## 未改动的部分（上游安全不变量全部保留）
 
 - 环回绑定 `server.listen(port, '127.0.0.1')`
 - `isAllowedHost` / `isAllowedOrigin` / 每进程 POST token / 同源检查
 - `MAX_JSON_BODY = 64 KiB` 请求体上限
 - URL 参数用 `--` 与前置参数分离
-- 输出文件名长度限制、任务历史有界（最多 30 条）、并发上限 3
+- 输出文件名长度限制、任务历史有界（最多 30 条）、同时最多 3 个任务在跑（其余排队，任务总数不限）
 - 完成后必须同时含视频流与音频流（FFmpeg 校验）
 - `Cross-Origin-Resource-Policy`、`Referrer-Policy`、`X-Content-Type-Options`、`default-src 'none'`、
   `base-uri 'none'`、`form-action 'none'`、CSP nonce 全部保持原样

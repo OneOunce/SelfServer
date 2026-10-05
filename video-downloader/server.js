@@ -36,6 +36,8 @@ const BUILD_ID = crypto.createHash('sha256').update([
   'scripts/bilibili-download.js', 'scripts/yt-dlp-plugins/leetools/yt_dlp_plugins/extractor/leetools_bilibili.py',
 ].map(file => file + '\0' + fs.readFileSync(path.join(__dirname, file), 'utf8')).join('\0')).digest('hex').slice(0, 12);
 const API_TOKEN = crypto.randomBytes(32).toString('base64url');
+// 每次进程启动都会换 API_TOKEN，宿主据此判断内嵌页面是否已过期（需要重新载入）
+const BOOT_ID = crypto.randomBytes(4).toString('hex');
 const PAGE_NONCE = crypto.randomBytes(18).toString('base64url');
 const MAX_JSON_BODY = 64 * 1024;
 const DOUYIN_ANONYMOUS_RESOLVER = path.join(__dirname, 'scripts', 'douyin-anonymous-resolver.js');
@@ -154,14 +156,59 @@ function saveConf(c) {
   finally { try { fs.unlinkSync(temp); } catch {} }
 }
 let conf = loadConf();
-if (IS_WIN && typeof conf.dir === 'string') {
-  conf.dir = conf.dir.replace(/%([^%]+)%/g, (all, name) => process.env[name] || all);
-}
-if (typeof conf.dir !== 'string' || !path.isAbsolute(conf.dir) || (IS_WIN && /^\/Users\//i.test(conf.dir))) conf.dir = DEFAULT_DIR;
 // SelfServer 内嵌版：下载目录白名单。非空时只允许列表内的目录，由宿主项目写入。
-const ALLOWED_DIRS = Array.isArray(conf.allowedDirs)
-  ? conf.allowedDirs.filter(d => typeof d === 'string' && path.isAbsolute(d)).map(d => path.resolve(d))
-  : [];
+// 数组本身可变，宿主改动 config.json 后由 reloadConf() 就地刷新，无需重启服务。
+const ALLOWED_DIRS = [];
+reloadConf();
+
+// 归一化并重新载入磁盘配置。宿主（SelfServer）在运行中改写 config.json 的
+// 下载目录或白名单时，靠这里让运行中的实例立刻看到新值。
+function reloadConf() {
+  conf = loadConf();
+  if (IS_WIN && typeof conf.dir === 'string') {
+    conf.dir = conf.dir.replace(/%([^%]+)%/g, (all, name) => process.env[name] || all);
+  }
+  if (typeof conf.dir !== 'string' || !path.isAbsolute(conf.dir) || (IS_WIN && /^\/Users\//i.test(conf.dir))) conf.dir = DEFAULT_DIR;
+  ALLOWED_DIRS.length = 0;
+  if (Array.isArray(conf.allowedDirs)) {
+    for (const d of conf.allowedDirs) {
+      if (typeof d === 'string' && path.isAbsolute(d)) ALLOWED_DIRS.push(path.resolve(d));
+    }
+  }
+  return conf;
+}
+
+// 当前进程能否写入下载目录。宿主（Python）与本模块可能运行在不同身份下，
+// ACL 与「受控文件夹访问」对二者判定不同，因此必须由本模块自己探测。
+// 结果缓存 30 秒，避免 /api/config 的高频轮询频繁创建文件。
+// 启动时清理过期残留：超过 2 小时的 staging 目录多半是中断的任务留下的
+function cleanupStaleStaging() {
+  const root = path.join(__dirname, 'bin', '.tmp', 'staging');
+  let names = [];
+  try { names = fs.readdirSync(root); } catch { return; }
+  const deadline = Date.now() - 2 * 60 * 60 * 1000;
+  for (const name of names) {
+    const dir = path.join(root, name);
+    try {
+      if (fs.statSync(dir).mtimeMs < deadline) fs.rmSync(dir, { recursive: true, force: true });
+    } catch { /* 清理失败不影响启动 */ }
+  }
+}
+cleanupStaleStaging();
+
+const dirWritableCache = { at: 0, ok: true };
+function dirWritable() {
+  if (!conf.dir) return false;
+  const now = Date.now();
+  if (now - dirWritableCache.at < 30000) return dirWritableCache.ok;
+  const probe = path.join(conf.dir, '.write-probe-' + process.pid);
+  let ok = false;
+  try { fs.writeFileSync(probe, '', { flag: 'wx' }); ok = true; } catch { ok = false; }
+  try { if (ok) fs.unlinkSync(probe); } catch { /* 删除受限不影响写入判定 */ }
+  dirWritableCache.at = now;
+  dirWritableCache.ok = ok;
+  return ok;
+}
 
 function isDirAllowed(dir) {
   if (!ALLOWED_DIRS.length) return true;               // 未配置白名单：与上游行为一致，不限制
@@ -239,6 +286,101 @@ function findXiaohongshuCookieBrowsers() {
 }
 
 const XHS_COOKIE_BROWSERS = findXiaohongshuCookieBrowsers();
+
+// ── cookies.txt：用户显式提供的登录态 ──
+// 约定放在模块根目录，格式为 Netscape cookies.txt（浏览器扩展导出）。
+// 有了它就不必再折腾 --cookies-from-browser：Chromium 124+ 的 App-Bound 加密
+// 让 yt-dlp 读不到本机 cookie，而扩展导出的是明文文件。
+// 工具只把路径交给 yt-dlp，不读取、不解析、不上传文件内容。
+const COOKIES_FILE = path.join(__dirname, 'cookies.txt');
+const cookieFileCache = { mtime: 0, ok: false };
+
+function hasCookieFile() {
+  let stat;
+  try { stat = fs.statSync(COOKIES_FILE); } catch { return false; }
+  if (!stat.isFile()) return false;
+  if (stat.mtimeMs === cookieFileCache.mtime) return cookieFileCache.ok;
+  let head = '';
+  let fd = null;
+  try {
+    fd = fs.openSync(COOKIES_FILE, 'r');
+    const buf = Buffer.alloc(256);
+    const read = fs.readSync(fd, buf, 0, 256, 0);
+    head = buf.slice(0, read).toString('utf8');
+  } catch { return false; }
+  finally { if (fd !== null) { try { fs.closeSync(fd); } catch {} } }
+  // Netscape 文件要么以标识注释开头，要么每行含制表符分隔的 7 个字段
+  const ok = /Netscape HTTP Cookie File/i.test(head) || head.includes('\t');
+  cookieFileCache.mtime = stat.mtimeMs;
+  cookieFileCache.ok = ok;
+  return ok;
+}
+
+// ── 抖音：本机默认浏览器的登录态 ──
+// 抖音已不再向未登录游客分享页内联播放数据，只能借本机浏览器的登录态。
+// 优先用 Windows 设置里的默认浏览器，再按 Chrome / Edge / Firefox 兜底。
+const BROWSER_PROGID_MAP = {
+  chromehtml: 'chrome',
+  chromiumhtm: 'chromium',
+  msedgehtm: 'edge',
+  msedge: 'edge',
+  firefoxurl: 'firefox',
+  operas: 'opera',
+  opstable: 'opera',
+  operahtml: 'opera',
+  bravehtml: 'brave',
+  vivaldihtm: 'vivaldi',
+  yandexbrowser: 'yandex',
+};
+
+// 读 Windows 记录的默认浏览器 ProgId。标准位置在部分系统上不存在，
+// 因此再查 UrlAssociations 下的 http/https 两处。
+function readDefaultBrowserProgId() {
+  if (!IS_WIN) return '';
+  const keys = [
+    'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\UserChoice',
+    'HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\https\\UserChoice',
+    'HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\http\\UserChoice',
+  ];
+  for (const key of keys) {
+    try {
+      const result = spawnSync('reg', ['query', key, '/v', 'ProgId'], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
+      const matched = String(result.stdout || '').match(/ProgId\s+REG_SZ\s+(\S+)/i);
+      if (matched) return matched[1];
+    } catch { /* 换下一个位置 */ }
+  }
+  return '';
+}
+
+let douyinCookieBrowsersCache = null;
+function douyinCookieBrowsers() {
+  if (douyinCookieBrowsersCache) return douyinCookieBrowsersCache;
+  const list = [];
+  const mapped = BROWSER_PROGID_MAP[readDefaultBrowserProgId().split('.')[0].toLowerCase()];
+  if (mapped) list.push(mapped);
+  for (const browser of ['chrome', 'edge', 'firefox']) {
+    if (!list.includes(browser)) list.push(browser);
+  }
+  // 只保留本机确实装了资料目录的浏览器，避免 yt-dlp 报「找不到浏览器」
+  const installed = findXiaohongshuCookieBrowsers();
+  douyinCookieBrowsersCache = list.filter((browser) => installed.includes(browser) && hasCookieSource(browser));
+  return douyinCookieBrowsersCache;
+}
+
+// Firefox 的 Profiles 目录可能存在却没有 cookies.sqlite（装过又卸过、或只剩空壳），
+// 此时 yt-dlp 只会报「找不到 cookies database」，白跑一趟。
+function hasCookieSource(browser) {
+  if (browser !== 'firefox') return true;
+  const roaming = process.env.APPDATA || '';
+  if (!roaming) return false;
+  const dir = path.join(roaming, 'Mozilla', 'Firefox', 'Profiles');
+  try {
+    return fs.readdirSync(dir).some((name) => {
+      const profile = path.join(dir, name);
+      return fs.statSync(profile).isDirectory() && fs.existsSync(path.join(profile, 'cookies.sqlite'));
+    });
+  } catch { return false; }
+}
 
 function safeFileName(value) {
   const cleaned = String(value || '抖音视频')
@@ -404,7 +546,11 @@ function formatEta(seconds) {
   return `${String(minutes).padStart(2, '0')}:${String(rounded % 60).padStart(2, '0')}`;
 }
 
-async function saveDouyinVideo(job, videoUrl, partFile, requestHeaders = {}) {
+async function saveDouyinVideo(job, videoUrl, partFile, requestHeaders = {}, kind = 'video', progress) {
+  // progress: [起始百分比, 结束百分比]。分轨下载时把总进度分段，避免两轨共用
+  // 同一个 0-100 造成「进度条满了却失败」的错觉
+  const range = Array.isArray(progress) ? progress : [0, 99.5];
+  const mapPct = (value) => range[0] + ((range[1] - range[0]) * (Number(value) || 0)) / 100;
   if (!isDouyinMediaUrl(videoUrl)) throw new Error('抖音播放地址未通过安全检查');
   const controller = new AbortController();
   let idleTimer;
@@ -424,7 +570,10 @@ async function saveDouyinVideo(job, videoUrl, partFile, requestHeaders = {}) {
       },
     });
     if (!response.ok) throw new Error(`视频请求失败（HTTP ${response.status}）`);
-    if (!/^video\//i.test(response.headers.get('content-type') || '')) throw new Error('抖音返回的内容不是视频');
+    const contentType = String(response.headers.get('content-type') || '');
+    // 视频轨要 video/*，音频轨（media-audio-*）是 audio/mp4
+    const typeOk = kind === 'audio' ? /^(?:video|audio)\//i.test(contentType) : /^video\//i.test(contentType);
+    if (!typeOk) throw new Error(`抖音返回的内容不是${kind === 'audio' ? '音频' : '视频'}（${contentType || '未知类型'}）`);
     if (!response.body) throw new Error('抖音没有返回视频数据');
 
     const total = Number(response.headers.get('content-length')) || 0;
@@ -442,7 +591,7 @@ async function saveDouyinVideo(job, videoUrl, partFile, requestHeaders = {}) {
         if (now - sampleTime >= 500) {
           const speed = (received - sampleBytes) * 1000 / (now - sampleTime);
           job.speed = formatSpeed(speed);
-          job.pct = total ? Math.min(99.5, received * 100 / total) : 0;
+          job.pct = total ? mapPct(Math.min(99.5, received * 100 / total)) : range[0];
           job.eta = total && speed > 0 ? formatEta((total - received) / speed) : '';
           sampleBytes = received;
           sampleTime = now;
@@ -461,9 +610,225 @@ async function saveDouyinVideo(job, videoUrl, partFile, requestHeaders = {}) {
   }
 }
 
-async function runDouyinJob(job) {
+// 抖音：游客分享页已限制访问，因此优先用本机默认浏览器的登录态，
+// 登录态通道彻底失败后才回落到游客页 + 隔离匿名会话（各只走一次，不循环）。
+// ── 抖音：带登录态的临时浏览器抓播放地址（内嵌版新增）──
+// yt-dlp 的抖音提取器缺 a_bogus 签名实现，只能靠真实浏览器拿到媒体请求地址。
+const DOUYIN_MEDIA_RESOLVER = path.join(__dirname, 'scripts', 'douyin-media-resolver.js');
+
+function getDouyinMediaInfo(id) {
+  return new Promise((resolve, reject) => {
+    if (!JS_NODE || !fs.existsSync(DOUYIN_MEDIA_RESOLVER)) {
+      return reject(new Error('临时浏览器组件不可用'));
+    }
+    const args = [DOUYIN_MEDIA_RESOLVER, String(id), hasCookieFile() ? COOKIES_FILE : '', ACTIVE_PROXY || ''];
+    const child = spawn(JS_NODE, args, {
+      windowsHide: true, stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      env: { ...process.env, NO_COLOR: '1' },
+    });
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) reject(error); else resolve(value);
+    };
+    const timer = setTimeout(() => { cancelResolver(child); finish(new Error('临时浏览器抓取播放地址超时')); }, 70000);
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (data) => { stdout += data.toString('utf8'); });
+    child.stderr.on('data', (data) => { stderr = (stderr + data.toString('utf8')).slice(-600); });
+    child.on('error', (error) => finish(new Error(`临时浏览器启动失败：${error.message}`)));
+    // 注意：子进程的 'exit' 比 'close' 先触发，且正常完成时 code=0。
+    // 这里只记日志，绝不 settle —— 否则会把成功的抓取误判为失败；
+    // 真正的异常退出（非 0 退出码）由下面的 'close' 分支处理。
+    child.on('exit', (code) => {
+      if (code !== 0) console.log(`[douyin-media] resolver 异常退出 code=${code} stderr=${stderr.trim() || '(空)'}`);
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      if (code !== 0) {
+        // 原始 stderr 写进宿主日志：出错时能看清是哪一步、哪句话触发的
+        console.log(`[douyin-media] exit=${code} stderr=${stderr.trim() || '(空)'}`);
+        return finish(new Error(stderr.trim() || '临时浏览器没有抓到播放地址'));
+      }
+      try {
+        const data = JSON.parse(stdout);
+        if (String(data.id) !== String(id) || !isDouyinMediaUrl(data.url)) throw new Error('返回的播放地址无效');
+        finish(null, {
+          id: String(id),
+          title: safeFileName(data.title || '抖音视频'),
+          url: data.url,
+          audioUrl: isDouyinMediaUrl(data.audioUrl) ? String(data.audioUrl) : '',
+          userAgent: String(data.userAgent || DOUYIN_MOBILE_UA),
+          referer: String(data.referer || 'https://www.douyin.com/'),
+        });
+      } catch (error) {
+        finish(new Error(`临时浏览器返回的数据无效：${error.message}`));
+      }
+    });
+  });
+}
+
+function isDouyinMediaUrl(value) {
+  const url = String(value || '');
+  if (!/^https?:/i.test(url)) return false;
+  if (/(?:^|\/\/|\.)douyinvod\.com|(?:^|\/\/|\.)bytecdn\.cn|(?:^|\/\/|\.)zjcdn\.com/i.test(url)) return true;
+  return /\/aweme\/v1\/play\//i.test(url);
+}
+
+// 抖音的降级链（与上游一致起步，逐步兜底）：
+//   1) 游客分享页 `_ROUTER_DATA`      —— 上游主路径，实测对不少视频仍然有效
+//   2) 隔离匿名临时会话                —— 上游兜底
+//   3) 登录态 yt-dlp（cookies.txt）    —— 抖音详情接口要 a_bogus 签名，yt-dlp 目前做不到
+//   4) 临时浏览器抓媒体请求地址         —— 实测可用，能拿到 douyinvod CDN 的签名直链
+function runDouyinJob(job) {
+  runDouyinVisitorChain(job).catch((error) => {
+    if (job.douyinYtTried) { runDouyinViaBrowserWithReason(job, error); return; }
+    job.douyinYtTried = true;
+    job.visitorError = error.message;
+    if (!hasCookieFile()) { runDouyinViaBrowserWithReason(job, error); return; }
+    job.phase = '游客通道受限，改用登录态';
+    job.err = '';
+    runYtdlpJob(job, { douyinFallback: true, cookieBrowsers: [] });
+  });
+}
+
+async function runDouyinVisitorChain(job) {
+  // 新一轮抓地址前清掉上一轮留下的通道原因。job 会被「再试一次」复用，
+  // 不清的话旧的 cookieErrText / visitorError 会串进这次的状态与错误文案。
+  job.cookieErrText = '';
+  job.visitorError = '';
+  job.phase = '获取抖音游客视频信息';
+  let info;
+  try {
+    info = await getDouyinVideoInfo(job.url);
+  } catch (visitorError) {
+    const id = visitorError.douyinVideoId || extractDouyinVideoId(job.url);
+    if (!id) throw visitorError;
+    job.phase = '建立隔离匿名临时会话';
+    try {
+      info = await getDouyinAnonymousVideoInfo(id);
+      job.note = '游客页受限，已自动使用隔离匿名临时会话';
+    } catch (anonymousError) {
+      throw new Error(`${visitorError.message}；${anonymousError.message}`);
+    }
+  }
+  await saveDouyinToDir(job, info, '下载抖音视频（游客模式）');
+}
+
+function runDouyinViaBrowserWithReason(job, cause) {
+  job.phase = '改用临时浏览器获取播放地址';
+  job.err = '';
+  const giveUp = (error) => {
+    // 按实际尝试顺序标注每一段，用户能直接看出游客通道是否真的试过
+    const parts = [];
+    if (cause && cause.message) parts.push(`① 游客分享页/匿名会话：${cause.message}`);
+    if (job.cookieErrText) parts.push(`② 登录态 yt-dlp：${job.cookieErrText}`);
+    parts.push(`③ 临时浏览器抓地址：${error.message}`);
+    finishDouyinError(job, new Error(parts.join('\n')));
+  };
+  runDouyinViaBrowser(job).catch((error) => {
+    // 抖音对短时间内的重复自动化请求会限流（页面直接显示未登录）。
+    // 换一个新的临时 profile、等 8 秒再试一次，多数情况能过。
+    if ((job.browserTries || 0) >= 2) { giveUp(error); return; }
+    job.browserTries = (job.browserTries || 0) + 1;
+    console.log(`[douyin] 浏览器通道第 ${job.browserTries} 次尝试失败：${error.message}`);
+    job.phase = `浏览器通道未取到地址，8 秒后重试（${job.browserTries}/2）`;
+    job.note = `第 ${job.browserTries} 次未取到地址：${error.message}`.slice(0, 120);
+    setTimeout(() => runDouyinViaBrowser(job).catch(giveUp), 8000);
+  });
+}
+
+async function runDouyinViaBrowser(job) {
+  let id = extractDouyinVideoId(job.url);
+  if (!id) {
+    const resolved = await fetchText(job.url);
+    id = extractDouyinVideoId(resolved.url)
+      || String(resolved.text.match(/"(?:aweme_id|itemId)"\s*:\s*"(\d{15,25})"/i)?.[1] || '');
+  }
+  if (!id) throw new Error('没有从抖音链接中识别出视频编号');
+  job.phase = '启动临时浏览器获取播放地址';
+  const info = await getDouyinMediaInfo(id);
+  job.note = '已通过临时浏览器取得播放地址';
+  await saveDouyinToDir(job, info, '下载抖音视频（浏览器地址）');
+}
+
+async function runDouyinVisitorJob(job, cause) {
+  if (job.douyinVisitorTried) {
+    finishDouyinError(job, new Error(cause && cause.message
+      ? cause.message
+      : '抖音游客页已限制访问，临时浏览器与登录态通道都没能取到播放地址'));
+    return;
+  }
+  job.douyinVisitorTried = true;
+  job.phase = '游客页与匿名会话';
+  job.err = '';
+  await downloadDouyinDirect(job);
+}
+
+// 成品已完整落盘并通过音画校验，只是没能搬进目标目录。这不是下载失败：
+// 任务转为「已暂存」，并把可直接取用的完整路径写进 note，避免用户白等一次重下。
+function markStaged(job, productFile, cause) {
+  job.status = 'staged';
+  job.phase = '已完成，暂存在临时目录';
+  job.pct = 100;
+  job.speed = ''; job.eta = ''; job.merging = false;
+  job.file = productFile;
+  job.name = path.basename(productFile);
+  job.err = '';
+  const reason = (cause && (cause.message || cause)) || '未知原因';
+  // 令牌失效 / 通道未放行是宿主侧改动后最常见的原因，明确告诉用户怎么救
+  const hint = /令牌/.test(reason) ? '，搬运令牌在宿主重启后已失效，请停止后重新启动视频下载服务'
+    : /未登录/.test(reason) ? '，搬运通道未放行，请先重启 SelfServer，再停止并启动视频下载服务'
+      : '';
+  job.note = `视频已完整下载并校验通过，但没能搬进目标目录（${reason}${hint}）。可直接取用：${productFile}`;
+}
+
+// 在临时目录里找这次视频已经合并好的成品。只认文件名里带同一个视频编号的文件，
+// 找不到编号就宁可不给结论——把别的视频当成这次的成果，正是之前误报「下载失败」的根源。
+function findStagedProduct(job) {
+  let id = '';
+  try { id = extractDouyinVideoId(job.url) || ''; } catch { id = ''; }
+  if (!id) return '';
+  const dirs = [job.stageDir, job.dir && path.join(job.dir, '.视频下载器临时')].filter(Boolean);
+  for (const dir of dirs) {
+    let names = [];
+    try { names = fs.readdirSync(dir); } catch { continue; }
+    for (const name of names) {
+      if (!/-merged\.mp4$/i.test(name) || !name.includes(`[${id}]`)) continue;
+      const file = path.join(dir, name);
+      const streams = inspectMedia(file);
+      if (streams.video && streams.audio) return file;
+    }
+  }
+  return '';
+}
+
+function finishDouyinError(job, error) {
+  // 关键：先看临时目录里有没有这次视频的成品。已经完整合并并通过校验的产物
+  // 绝不能报「下载失败」——那会让用户以为白下了一次，实际文件就在磁盘上。
+  const staged = findStagedProduct(job);
+  if (staged) { markStaged(job, staged, error); return; }
+  // 各通道的原因由调用方汇总（runDouyinViaBrowserWithReason 已经拼好 visitorError /
+  // cookieErrText / 浏览器错误），这里只补超时与兜底文案，避免同一段话出现两次
+  job.status = 'error';
+  job.phase = '失败';
+  const message = error.name === 'AbortError' ? '抖音请求超时，请重试' : (error.message || '抖音下载失败');
+  // 失败时把残留位置说出来，否则用户看到「下载失败」却找不到已经下载的那几兆数据
+  const leftover = (job.stageDir || path.join(job.dir, '.视频下载器临时'));
+  job.err = message + (hasLeftover(leftover) ? `（已下载的部分文件保留在：${leftover}）` : '');
+}
+
+function hasLeftover(dir) {
+  try { return fs.existsSync(dir) && fs.readdirSync(dir).length > 0; }
+  catch { return false; }
+}
+
+async function downloadDouyinDirect(job) {
   const tempDir = path.join(job.dir, '.视频下载器临时');
-  let partFile = '';
   try {
     job.phase = '获取抖音游客视频信息';
     let info;
@@ -480,6 +845,65 @@ async function runDouyinJob(job) {
         throw new Error(`${visitorError.message}；${anonymousError.message}`);
       }
     }
+    await saveDouyinToDir(job, info, '下载抖音视频（游客模式）');
+  } catch (error) {
+    throw error;
+  }
+}
+
+// 抖音网页播放器用 MSE 分轨播放，浏览器通道会分别拿到视频轨与音频轨，
+// 两条轨各自下载后用 FFmpeg 无损合并（-c copy，不重编码）。
+function mergeAvTracks(videoFile, audioFile, outFile) {
+  return new Promise((resolve, reject) => {
+    if (!FFMPEG) { reject(new Error('缺少 FFmpeg，无法合并音视频')); return; }
+    const args = ['-y', '-i', videoFile, '-i', audioFile, '-c', 'copy',
+      '-map', '0:v:0', '-map', '1:a:0', '-shortest', '-f', 'mp4', outFile];
+    const child = spawn(FFMPEG, args, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+    let err = '';
+    if (child.stderr) child.stderr.on('data', (d) => { err = (err + d.toString('utf8')).slice(-500); });
+    child.on('error', (error) => reject(new Error(`FFmpeg 启动失败：${error.message}`)));
+    child.on('close', (code) => {
+      if (code === 0 && fs.existsSync(outFile)) { resolve(); return; }
+      const tail = err.split(/\r?\n/).filter(Boolean).slice(-3).join(' ');
+      reject(new Error(`音视频合并失败（退出码 ${code}）${tail ? '：' + tail : ''}`));
+    });
+  });
+}
+
+// ── 搬运通道（内嵌版）──
+// 本机有一条按路径划界的策略：位于 SelfServer 项目目录内的可执行文件不能写
+// 用户数据目录（Downloads 等），同一份二进制换个位置就能写。所以下载与合并都在
+// 项目盘内完成，最后请宿主（其身份的进程不受该限制）搬到目标目录。
+// 宿主没注入 SELF_RELAY_URL 时退化为本地移动，独立运行行为不变。
+const RELAY_URL = String(process.env.SELF_RELAY_URL || '');
+const RELAY_TOKEN = String(process.env.SELF_RELAY_TOKEN || '');
+
+async function relayToHost(source, target) {
+  if (!RELAY_URL) {                       // 无宿主：直接本地移动
+    fs.renameSync(source, target);
+    return target;
+  }
+  const response = await fetch(RELAY_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Relay-Token': RELAY_TOKEN },
+    body: JSON.stringify({ source, target }),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.success) throw new Error(data.error || '宿主搬运失败');
+  return String(data.path || target);
+}
+
+// 两条抖音通道共用。四个阶段彼此独立：
+//   1) 下载（唯一允许重试的阶段，重试前清场）
+//   2) 合并（失败只报错，绝不重下已到手的两轨）
+//   3) 校验（FFprobe 确认音画齐备）
+//   4) 搬运（宿主代搬到目标目录）
+// 之前把下载与合并塞在同一个重试循环里，导致"两轨已下完、只差合并"时被连着重下
+// 三十多兆，还会因残留文件抛 EEXIST 把整个服务带崩。
+async function saveDouyinToDir(job, info, firstPhaseLabel) {
+  const tempDir = job.stageDir || path.join(job.dir, '.视频下载器临时');
+  let partFile = '';
+  try {
     job.name = `${info.title} [${info.id}].mp4`;
     job.file = path.join(job.dir, job.name);
     if (fs.existsSync(job.file)) {
@@ -493,35 +917,120 @@ async function runDouyinJob(job) {
     }
 
     fs.mkdirSync(tempDir, { recursive: true });
-    partFile = path.join(tempDir, `${info.id}-${job.id}.mp4.part`);
+    // 产物按「视频标题 [id]」命名，中间文件也看得懂；合并输出必须是 .mp4 ——
+    // FFmpeg 靠扩展名判断容器，*.mp4.part 会报「Error initializing the muxer」。
+    const baseName = `${info.title} [${info.id}]`;
+    partFile = path.join(tempDir, `${baseName}-merged.mp4`);
+    const videoPart = path.join(tempDir, `${baseName}-video.mp4`);
+    const audioPart = path.join(tempDir, `${baseName}-audio.mp4`);
+    const drop = (file) => { try { fs.unlinkSync(file); } catch {} };
+
+    // ── 阶段 1：逐轨下载。已完整的轨道直接复用，只补缺的那一轨 ──
+    // （之前这里是「两轨一起清场再一起下」，音频轨断线就会把已下好的 22MB 视频轨删掉）
     for (let attempt = 1; attempt <= 2; attempt++) {
       job.attempt = attempt;
-      job.phase = attempt === 1 ? '下载抖音视频（游客模式）' : '抖音下载自动重试';
       try {
-        await saveDouyinVideo(job, info.url, partFile, info);
+        if (info.audioUrl && trackComplete(videoPart, 'video') && trackComplete(audioPart, 'audio')) {
+          job.note = '复用已下载的两轨';
+          break;
+        }
+        if (!trackComplete(videoPart, 'video')) {
+          drop(videoPart); drop(partFile);
+          job.phase = attempt === 1 ? firstPhaseLabel : `${firstPhaseLabel}（重试视频轨）`;
+          await saveDouyinVideo(job, info.url, videoPart, info, 'video', [0, 92]);
+        }
+        if (info.audioUrl && !trackComplete(audioPart, 'audio')) {
+          drop(audioPart); drop(partFile);
+          // 分轨播放：音频轨是另一条请求，合并后才有声音
+          job.phase = '下载音频轨';
+          await saveDouyinVideo(job, info.audioUrl, audioPart, info, 'audio', [92, 99]);
+        }
         break;
       } catch (error) {
-        try { fs.unlinkSync(partFile); } catch {}
-        if (attempt === 2) throw error;
+        if (attempt === 2) throw new Error(`下载两轨失败：${error.message}`);
         job.pct = 0; job.speed = ''; job.eta = '';
         await new Promise(resolve => setTimeout(resolve, 800));
       }
     }
-    fs.renameSync(partFile, job.file);
-    partFile = '';
+
+    // ── 阶段 2：合并（不重下）──
+    if (info.audioUrl) {
+      job.phase = '合并音视频';
+      try {
+        await mergeAvTracks(videoPart, audioPart, partFile);
+      } catch (error) {
+        // 两轨是完整的，保留它们，只把合并失败的原因说清楚
+        throw new Error(`${error.message}；两轨文件已保留在 ${tempDir}，重新点「重试」只会再合并一次、不会重新下载`);
+      }
+    } else {
+      fs.renameSync(videoPart, partFile);
+    }
+
+    // ── 阶段 3：校验 ──
     job.phase = '校验音视频';
-    const streams = inspectMedia(job.file);
+    const streams = inspectMedia(partFile);
     if (!streams.video || !streams.audio) throw new Error('下载文件缺少画面或声音');
+    if (RELAY_URL) {
+      job.phase = '搬运到目标目录';
+      try {
+        await relayToHost(partFile, job.file);
+        try { fs.unlinkSync(partFile); } catch {}
+      } catch (relayError) {
+        // 成品已经完整落盘并通过音画校验，搬运失败不等于下载失败。
+        // 保留 staging 里的成品，任务转为「已暂存」，用户能直接取走这个文件。
+        markStaged(job, partFile, relayError);
+        partFile = '';
+        return;
+      }
+    } else {
+      fs.renameSync(partFile, job.file);
+    }
+    // 成功即清干净：成品已就位，两轨和临时目录都不该留下。
+    // 此前只在有 job.stageDir 时删整个目录，独立运行（RELAY_URL 为空、stageDir 也为空）
+    // 时只 unlink 了合并产物，几十兆的两轨会一直堆在 .视频下载器临时 里。
+    cleanupAfterSuccess([partFile, videoPart, audioPart], tempDir, job.stageDir);
+    partFile = '';
     job.status = 'done'; job.phase = '完成'; job.pct = 100; job.speed = ''; job.eta = '';
   } catch (error) {
-    if (partFile) { try { fs.unlinkSync(partFile); } catch {} }
-    job.status = 'error';
-    job.err = error.name === 'AbortError' ? '抖音请求超时，请重试' : (error.message || '抖音下载失败');
+    // 刻意不删任何产物：合并 / 校验 / 搬运失败时，已下载的两轨与合并结果都留着，
+    // 重新点「重试」会直接复用，不必再花流量重下。
+    throw error;
+  }
+}
+
+// 单个轨道是否已完整落盘：文件够大且 FFprobe 认得出对应的流。
+// 逐轨判断的意义：音频轨断线时，已经下好的视频轨要留下，不要跟着重下。// 成功收尾时清掉中间产物。
+// 宿主模式下每个任务有独立 stageDir，整目录删除最彻底；独立运行时多个任务共用
+// job.dir/.视频下载器临时，只能删本次自己的文件，再尝试删空目录——删不掉说明还有
+// 别的任务在用，绝不能为了清理把别人的中间文件一起带走。
+function cleanupAfterSuccess(files, tempDir, stageDir) {
+  for (const file of files) {
+    if (!file) continue;
+    try { fs.unlinkSync(file); } catch {}
+  }
+  if (stageDir) {
+    try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch {}
+    return;
+  }
+  if (tempDir) {
+    try { fs.rmdirSync(tempDir); } catch {}
+  }
+}
+
+function trackComplete(file, kind) {
+  try {
+    if (!fs.existsSync(file) || fs.statSync(file).size < 1024) return false;
+    const media = inspectMedia(file);
+    return kind === 'audio' ? !!media.audio : !!media.video;
+  } catch {
+    return false;
   }
 }
 
 async function runYangshipinJob(job) {
-  const tempDir = path.join(job.dir, '.视频下载器临时');
+  // 有宿主搬运通道时先落在项目盘内，完工再搬到目标目录
+  const outDir = job.stageDir || job.dir;
+  const tempDir = path.join(outDir, '.视频下载器临时');
   let partFile = '';
   try {
     for (let attempt = 1; attempt <= 2; attempt++) {
@@ -530,13 +1039,13 @@ async function runYangshipinJob(job) {
       try {
         const info = await yangshipin.resolve(job.url);
         const title = safeFileName(info.title);
-        const preferred = path.join(job.dir, `${title} [${info.id}].mp4`);
+        const preferred = path.join(outDir, `${title} [${info.id}].mp4`);
         job.name = path.basename(preferred);
         job.note = `央视频 · ${info.height}p`;
         if (await yangshipin.verifyFile(preferred, info)) {
           const streams = inspectMedia(preferred);
           if (streams.video && streams.audio) {
-            job.file = preferred;
+            job.file = path.join(job.dir, path.basename(preferred));
             job.note += ' · 此前已下载过';
             job.status = 'done'; job.phase = '完成'; job.pct = 100;
             return;
@@ -563,11 +1072,24 @@ async function runYangshipinJob(job) {
         try { fs.linkSync(partFile, destination); }
         catch (error) {
           if (error.code !== 'EEXIST') throw error;
-          destination = path.join(job.dir, `${title} [${info.id}-${job.id}].mp4`);
+          destination = path.join(outDir, `${title} [${info.id}-${job.id}].mp4`);
           fs.linkSync(partFile, destination);
         }
         fs.unlinkSync(partFile); partFile = '';
-        job.file = destination; job.name = path.basename(destination);
+        if (RELAY_URL) {
+          // 搬运到目标目录：项目盘内不受限，目标目录由宿主代写
+          job.phase = '搬运到目标目录';
+          const finalPath = path.join(job.dir, path.basename(destination));
+          await relayToHost(destination, finalPath);
+          try { fs.unlinkSync(destination); } catch {}
+          job.file = finalPath;
+        } else {
+          if (destination !== preferred) fs.renameSync(destination, preferred);
+          job.file = preferred;
+        }
+        job.name = path.basename(job.file);
+        // 成功即清掉本次的临时目录（与抖音路径一致，避免 staging 越积越多）
+        cleanupAfterSuccess([], path.join(outDir, '.视频下载器临时'), job.stageDir);
         job.status = 'done'; job.phase = '完成'; job.pct = 100; job.speed = ''; job.eta = '';
         return;
       } catch (error) {
@@ -587,8 +1109,14 @@ async function runYangshipinJob(job) {
 
 let browserQueue = Promise.resolve();
 let browserPending = 0;
+const BROWSER_SLOTS = 3;
 async function discoverPageVideo(job) {
-  if (browserPending >= 3) throw new Error('正在识别其他网页，请稍后点击重试');
+  // 识别能力本身是串行队列，满了就等空位（最多 60 秒），不再直接拒绝任务
+  const deadline = Date.now() + 60000;
+  while (browserPending >= BROWSER_SLOTS) {
+    if (Date.now() > deadline) throw new Error('网页识别排队超时，请稍后重试');
+    await new Promise(resolve => setTimeout(resolve, 200));
+  }
   browserPending++;
   const previous = browserQueue;
   let release;
@@ -628,38 +1156,114 @@ async function discoverPageVideo(job) {
   } finally { browserPending--; release(); }
 }
 
-function newJob(url, dir) {
-  if ([...jobs.values()].filter(j => j.status === 'running').length >= 3) throw httpError(429, '最多同时下载三个视频，请等待一个任务结束后重试');
-  if (!isDirAllowed(dir)) throw httpError(403, '该保存目录不在允许的目录范围内，请在界面中重新选择');
-  fs.mkdirSync(dir, { recursive: true });
-  const probe = path.join(dir, '.write-test-' + crypto.randomBytes(6).toString('hex'));
-  try { fs.writeFileSync(probe, '', { flag: 'wx' }); } catch { throw httpError(400, '保存目录无法写入，请更换保存位置'); }
-  finally { try { fs.unlinkSync(probe); } catch {} }
-  // 防内存泄漏:任务 Map 只增不减,超 60 条时清掉最老的已结束任务(running 的不动),保留最近 40
-  if (jobs.size > 60) { [...jobs.values()].sort((a, b) => a.t - b.t).slice(0, jobs.size - 40).forEach((j) => { if (j.status !== 'running') jobs.delete(j.id); }); }
-  const id = crypto.randomBytes(5).toString('hex');
-  const job = { id, url, name: url, pct: 0, speed: '', eta: '', status: 'running', err: '', file: '', dir, merging: false, phase: '准备下载', attempt: 1, t: Date.now() };
-  jobs.set(id, job);
-  if (yangshipin.isYangshipinUrl(url)) {
-    runYangshipinJob(job);
-    return job;
-  }
-  if (isDouyinUrl(url)) {
-    runDouyinJob(job);
-    return job;
-  }
+// ── 任务调度：同时最多跑 MAX_PARALLEL_DOWNLOADS 个，其余进 pendingQueue 排队 ──
+// 任务总数没有上限：超出并发数的照常创建，只是显示「排队中」等空位。
+const MAX_PARALLEL_DOWNLOADS = 3;
+const pendingQueue = [];   // 排队中的任务 id，先进先出
 
-  runYtdlpJob(job);
+function isActive(job) { return job.status === 'running' || job.status === 'queued'; }
+function runningCount() { let n = 0; for (const j of jobs.values()) if (j.status === 'running') n++; return n; }
+function queueDepth() { return pendingQueue.length; }
+// 彻底移除一个任务：连带从排队队列里摘掉，避免队列里留下悬空 id。
+function dropJob(id) {
+  const index = pendingQueue.indexOf(id);
+  if (index >= 0) pendingQueue.splice(index, 1);
+  return jobs.delete(id);
+}
+
+// 真正启动一个任务（只在并发未满时调用）。
+// 兜底：任务内部的意外异常只把这个任务标记为失败，绝不允许拖垮整个服务
+// （曾因 EEXIST 未被接住而让 node 进程直接退出）
+function startJob(job) {
+  const index = pendingQueue.indexOf(job.id);
+  if (index >= 0) pendingQueue.splice(index, 1);
+  job.status = 'running';
+  job.phase = '准备下载';
+  const guard = (runner) => { try { runner(); } catch (error) { onJobCrash(job, error); } };
+  if (yangshipin.isYangshipinUrl(job.url)) return guard(() => runYangshipinJob(job));
+  if (isDouyinUrl(job.url)) return guard(() => runDouyinJob(job));
+  return guard(() => runYtdlpJob(job));
+}
+
+// 有空位就按提交顺序把排队任务拉起来，直到并发数再次满。
+function pumpQueue() {
+  while (pendingQueue.length) {
+    if (runningCount() >= MAX_PARALLEL_DOWNLOADS) return;
+    const job = jobs.get(pendingQueue.shift());
+    if (!job || job.status !== 'queued') continue;   // 已被清空或取消
+    startJob(job);
+  }
+}
+// 任务收尾（成功或失败）都会腾出并发名额。收尾分支散落在各处，
+// 用定时兜底自动补位，比在每个分支里手动回调更不容易漏。
+setInterval(pumpQueue, 700).unref();
+
+function newJob(url, dir) {
+  if (!isDirAllowed(dir)) throw httpError(403, '该保存目录不在允许的目录范围内，请在宿主页面中重新选择');
+  // 有宿主搬运通道时，一切中间产物都落在项目盘内（那里对本进程可写），
+  // 完成后再由宿主搬进目标目录；否则按原样直接写目标目录。
+  // 目录按「视频」而不是「任务」划分：同一个视频重复下载（重试、合并失败后再试）
+  // 会落进同一个目录，从而复用已下完的音视频轨，不必重复下载几十兆。
+  const stagingRoot = RELAY_URL ? path.join(__dirname, 'bin', '.tmp', 'staging') : '';
+  const videoKey = extractDouyinVideoId(url)
+    || crypto.createHash('sha1').update(url).digest('hex').slice(0, 16);
+  const stageDir = stagingRoot
+    ? path.join(stagingRoot, `dy-${videoKey}`)
+    : path.join(dir, '.视频下载器临时');
+  try { fs.mkdirSync(stageDir, { recursive: true }); }
+  catch (error) { throw httpError(400, `无法创建临时目录：${error.message}`); }
+  if (!stagingRoot) {
+    try { fs.mkdirSync(dir, { recursive: true }); }
+    catch (error) { throw httpError(400, `无法创建保存目录：${error.message}`); }
+  }
+  const probe = path.join(stageDir, '.write-test-' + crypto.randomBytes(6).toString('hex'));
+  try { fs.writeFileSync(probe, '', { flag: 'wx' }); }
+  catch (error) {
+    // 定位结论：本机 360 的文件系统过滤驱动按「可执行文件所在路径」划界，
+    // 项目目录内的进程不能直接写用户数据目录；同一份二进制换个位置就能写。
+    // 因此有宿主搬运通道时，下载落在项目盘内再由宿主搬过去。
+    const hint = /EPERM|EACCES|permission/i.test(String(error.code || '') + error.message)
+      ? (RELAY_URL
+        ? '。目标目录对该进程不可写，下载会先落在项目盘内再由宿主搬运'
+        : '。本机安全组件（360 文件系统防护）按可执行文件所在路径划界：'
+          + '从 SelfServer 目录启动的进程不能直接写用户数据目录，而同一份程序单独启动即可写。'
+          + '请重启视频下载服务以启用宿主搬运通道，或临时改选项目所在磁盘内的目录')
+      : '';
+    throw httpError(400, `保存目录无法写入：${error.message}${hint}`);
+  }
+  finally { try { fs.unlinkSync(probe); } catch {} }
+  // 防内存泄漏:任务 Map 只增不减,超 60 条时清掉最老的已结束任务(进行中与排队中的不动),保留最近 40
+  if (jobs.size > 60) { [...jobs.values()].sort((a, b) => a.t - b.t).slice(0, jobs.size - 40).forEach((j) => { if (!isActive(j)) dropJob(j.id); }); }
+  const id = crypto.randomBytes(5).toString('hex');
+  const job = { id, url, name: url, pct: 0, speed: '', eta: '', status: 'queued', err: '', file: '', dir, stageDir, merging: false, phase: '排队中', attempt: 1, t: Date.now() };
+  jobs.set(id, job);
+  if (runningCount() >= MAX_PARALLEL_DOWNLOADS) pendingQueue.push(id);
+  else startJob(job);
   return job;
 }
 
+function onJobCrash(job, error) {
+  console.log(`[job ${job.id}] 未捕获异常：${(error && error.stack) || error}`);
+  if (job.status === 'running') {
+    job.status = 'error';
+    job.phase = '失败';
+    job.err = `任务内部异常：${(error && error.message) || error}`;
+  }
+}
+
 function runYtdlpJob(job, options = {}) {
-  const { url, dir } = job;
+  const { url } = job;
+  const dir = job.dir;
+  // 有宿主搬运通道时，所有产物先落在项目盘内（那里对本进程可写），完工再搬运
+  const outDir = job.stageDir || dir;
   const downloadUrl = options.mediaUrl || url;
   const isXhs = isXiaohongshuUrl(url);
   const isBili = !options.fromBrowser && bilibiliDownload.isBilibiliUrl(url);
-  const tempDir = path.join(dir, '.视频下载器临时', job.id);
-  const args = ['--no-config', '--encoding', 'utf-8', '--newline', '--progress', '--no-playlist', '--no-overwrites', '--abort-on-unavailable-fragments', '-P', dir, '-P', `temp:${tempDir}`, '-o', '%(title).80s [%(id)s].%(ext)s',
+  // 需要借登录态的浏览器列表：小红书固定用本机已装的；抖音用默认浏览器优先的列表
+  const cookieBrowsers = options.cookieBrowsers || (isXhs ? XHS_COOKIE_BROWSERS : []);
+  const siteName = options.douyinFallback ? '抖音' : (isXhs ? '小红书' : (isYouTubeUrl(url) ? 'YouTube' : '该网站'));
+  const tempDir = path.join(outDir, '.yt-dlp', job.id);
+  const args = ['--no-config', '--encoding', 'utf-8', '--newline', '--progress', '--no-playlist', '--no-overwrites', '--abort-on-unavailable-fragments', '-P', outDir, '-P', `temp:${tempDir}`, '-o', '%(title).80s [%(id)s].%(ext)s',
     '--print', 'after_move:__FINAL_FILE__%(filepath)s',
     '--socket-timeout', '20',                       // 20秒握手/读取超时:网络抖一下就快速失败重来,不再卡 0.0% 干等
     '--retries', '10', '--fragment-retries', '10',  // 偶发失败自动重试10次:治 B站 TLS 握手偶发超时导致的硬失败
@@ -670,6 +1274,8 @@ function runYtdlpJob(job, options = {}) {
   if (FFMPEG) { args.push('-f', 'bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b', '--merge-output-format', 'mp4', '--ffmpeg-location', FFMPEG); }
   else { args.push('-f', 'b'); }
   if (!isBili && ACTIVE_PROXY) args.push('--proxy', ACTIVE_PROXY);
+  // 用户提供的 cookies.txt 对所有站点生效：yt-dlp 只会发送域名匹配的 Cookie
+  if (hasCookieFile()) args.push('--cookies', COOKIES_FILE);
   if (options.fromBrowser) {
     args.push('--referer', options.referer, '--user-agent', options.userAgent);
     const videoId = crypto.createHash('sha256').update(url).digest('hex').slice(0, 10);
@@ -678,10 +1284,12 @@ function runYtdlpJob(job, options = {}) {
   }
 
   const startAttempt = (attempt, cookieIndex = -1) => {
-    const cookieBrowser = isXhs && cookieIndex >= 0 ? XHS_COOKIE_BROWSERS[cookieIndex] : '';
+    const cookieBrowser = cookieIndex >= 0 ? cookieBrowsers[cookieIndex] : '';
     job.attempt = attempt;
     job.status = 'running';
-    job.phase = cookieBrowser ? `读取 ${cookieBrowser} 登录状态后下载小红书` : (attempt > 1 ? '自动重试' : options.fromBrowser ? '下载网页视频' : '准备下载');
+    job.phase = cookieBrowser ? `读取 ${cookieBrowser} 登录状态后下载${siteName}`
+      : (attempt > 1 ? '自动重试' : options.fromBrowser ? '下载网页视频'
+        : (options.douyinFallback ? '尝试 yt-dlp 直接解析抖音链接' : '准备下载'));
     if (isBili) job.phase = attempt > 1 && ACTIVE_PROXY ? '切换直连并检测B站备用地址' : '检测B站可用下载地址';
     job.err = '';
     job.pct = 0;
@@ -731,7 +1339,16 @@ function runYtdlpJob(job, options = {}) {
       // A failed transfer may leave playable but incomplete tracks. Never turn a nonzero exit into success.
       if (code === 0) {
         job.phase = '校验音视频';
-        try { await finishVideoJob(job); }
+        try {
+          await finishVideoJob(job);
+          // 有宿主搬运通道时，文件先落在项目盘内，校验通过再搬到目标目录
+          if (RELAY_URL && job.file) {
+            job.phase = '搬运到目标目录';
+            const finalPath = path.join(job.dir, path.basename(job.file));
+            await relayToHost(job.file, finalPath);
+            job.file = finalPath;
+          }
+        }
         catch (error) { job.status = 'error'; job.phase = '失败'; job.err = error.message; }
         return;
       }
@@ -741,8 +1358,15 @@ function runYtdlpJob(job, options = {}) {
         && /Sign in to confirm you(?:'|’)?re not a bot|confirm your age|not a bot/i.test(errTail);
       const xhsNeedsLogin = isXhs
         && /No video formats found|login|log in|cookie|captcha|forbidden|HTTP Error 403|initial state/i.test(errTail);
-      const xhsCookieReadFailed = isXhs
-        && /Could not copy .*cookie database|Failed to decrypt|cookie.*(?:locked|permission denied)|CookieLoadError/i.test(errTail);
+      const cookieReadFailed = !!cookieBrowser
+        && /Could not copy .*cookie database|Failed to decrypt|cookie.*(?:locked|permission denied)|CookieLoadError|Unsupported browser|not a supported browser/i.test(errTail);
+      // Chrome/Edge 124+ 的 App-Bound 加密：yt-dlp 无法用当前账户解密，只能换浏览器或用 cookies.txt
+      const cookieDecryptFailed = !!cookieBrowser
+        && /Failed to decrypt with DPAPI|app.?bound/i.test(errTail);
+      const douyinNeedsLogin = !!options.douyinFallback
+        && /No video formats found|login|log in|cookie|captcha|forbidden|HTTP Error 403|initial state|Unsupported URL|sign in/i.test(errTail);
+      // 抖音已确认游客通道不可用：进入登录态模式后，把本机可用的浏览器逐个试完
+      const douyinWantsCookie = !!options.douyinFallback && cookieIndex + 1 < cookieBrowsers.length;
       if (!options.fromBrowser && browserDiscovery.eligible(url, errTail)) {
         job.pct = 0; job.speed = ''; job.eta = ''; job.merging = false;
         discoverPageVideo(job).then(info => runYtdlpJob(job, info)).catch(error => {
@@ -750,9 +1374,19 @@ function runYtdlpJob(job, options = {}) {
         });
         return;
       }
-      if (isXhs && (xhsNeedsLogin || cookieBrowser) && cookieIndex + 1 < XHS_COOKIE_BROWSERS.length) {
+      // 登录态通道逐个浏览器尝试：先不带 Cookie，再按列表依次带上
+      if (cookieBrowsers.length && (xhsNeedsLogin || douyinWantsCookie || cookieBrowser)
+          && cookieIndex + 1 < cookieBrowsers.length) {
         job.phase = '尝试本机浏览器登录状态'; job.err = ''; job.pct = 0; job.merging = false;
         return setTimeout(() => startAttempt(attempt + 1, cookieIndex + 1), 300);
+      }
+      // 抖音：登录态通道全部失败后，改用临时浏览器抓媒体请求地址
+      if (options.douyinFallback && !job.douyinBrowserTried) {
+        job.douyinBrowserTried = true;
+        job.cookieErrText = describeDownloadError(message);
+        job.phase = '登录态未成功，改用临时浏览器抓取播放地址';
+        job.err = ''; job.pct = 0; job.speed = ''; job.eta = ''; job.merging = false;
+        return setTimeout(() => runDouyinViaBrowserWithReason(job, new Error(job.visitorError || '')), 200);
       }
       if (isBili && attempt < 2 && bilibiliDownload.isConnectionFailure(errTail)) {
         job.phase = ACTIVE_PROXY ? '准备切换直连重试' : '重新获取B站下载地址';
@@ -767,8 +1401,15 @@ function runYtdlpJob(job, options = {}) {
       job.phase = '失败';
       if (youtubeIpChallenge) {
         job.err = 'YouTube 当前代理节点触发了临时风控（不是本工具要求 Cookie）。请在 Clash 切换节点后重新下载。';
-      } else if (isXhs && xhsCookieReadFailed) {
-        job.err = '已识别小红书链接，但 Windows 暂时无法读取浏览器登录状态。请完全退出 Chrome/Edge 后重新下载；不会删除或上传 Cookie。';
+      } else if (cookieDecryptFailed) {
+        job.err = '已识别抖音链接，但 yt-dlp 无法解密本机 Chromium 系浏览器（Chrome / Edge 124+ 启用了 App-Bound 加密）。请改用 Firefox 登录抖音后重试；或用浏览器扩展导出 Netscape 格式的 cookies.txt 放到模块目录再下载。';
+      } else if (cookieReadFailed) {
+        job.err = `已识别${siteName}链接，但 Windows 暂时无法读取浏览器登录状态。请完全退出本机默认浏览器（Chrome / Edge / Chromium 系）后重新下载；不会删除或上传 Cookie。`;
+      } else if (options.douyinFallback) {
+        // 说明真实原因：不是 cookie 不对，而是抖音要求浏览器端签名，yt-dlp 还做不到
+        job.err = '抖音接口要求浏览器端签名（a_bogus），yt-dlp 目前无法生成，因此抖音页面链接暂时不能直接下载。'
+          + (job.cookieErrText ? `（yt-dlp 原始提示：${job.cookieErrText.slice(0, 110)}）` : '')
+          + '请在浏览器里打开该视频，用开发者工具的 Network 面板复制 mp4 / m3u8 直链后粘贴到此处，或改用 B 站、YouTube 等来源。';
       } else if (isXhs && xhsNeedsLogin) {
         job.err = XHS_COOKIE_BROWSERS.length
           ? '小红书没有返回可下载的视频。请确认这是视频笔记，并从小红书“分享→复制链接”取得最新地址后重试。'
@@ -779,7 +1420,7 @@ function runYtdlpJob(job, options = {}) {
       }
     });
   };
-  startAttempt(1);
+  startAttempt(1, options.startWithCookie && cookieBrowsers.length ? 0 : -1);
   return job;
 }
 
@@ -827,11 +1468,14 @@ button:disabled{opacity:.45;cursor:default;transform:none}
 .bar{height:5px;background:var(--field);border-radius:999px;overflow:hidden}
 .bar i{display:block;height:100%;background:var(--blue);border-radius:999px;transition:width .4s ease}
 .job.done .bar i{background:var(--green)}
+.job.queued{opacity:.72}
+.job.queued .bar i{background:var(--tx3)}
 .meta{display:flex;justify-content:space-between;gap:12px;margin-top:9px;font-size:11px;color:var(--tx2)}
-.meta .st-done{color:var(--green)} .meta .st-err{color:var(--red)}
+.meta .st-done{color:var(--green)} .meta .st-err{color:var(--red)} .meta .st-warn{color:#b06a00;font-weight:600} .meta .st-queue{color:var(--tx2);font-weight:600}
 .meta a{color:var(--blue);text-decoration:none;cursor:pointer}
 .meta a:hover{text-decoration:underline}
 .err{color:var(--red);font-size:11px;margin-top:8px;line-height:1.55;word-break:break-all}
+.warn{color:#b06a00;font-size:11px;margin-top:8px;line-height:1.55;word-break:break-all}
 .empty{padding:20px 12px;text-align:center;color:var(--tx3);font-size:12px}
 .foot{margin:18px auto 0;padding:12px 16px;max-width:680px;text-align:center;font-size:10.5px;color:var(--tx3);line-height:2;background:rgba(255,255,255,.34);border:1px solid var(--line);border-radius:14px;backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px)}
 .badge{display:inline-block;padding:0 7px;border:1px solid var(--line);border-radius:999px;margin:0 2px;background:rgba(255,255,255,.3)}
@@ -871,14 +1515,18 @@ async function api(p,body){const r=await fetch(p,body?{method:'POST',headers:{'C
 async function refreshConf(){const c=await api('/api/config');$('#dir').textContent=c.dir;
   $('#foot').innerHTML='小伊做的小工具 · <a href="https://github.com/Lyee0011/leetools">开源于 GitHub</a><br>本地运行，文件不上传；请只下载你有权保存的内容。<details class="status"><summary>查看运行状态</summary>引擎 yt-dlp <span class="badge '+(c.ytdlp?'on">✓':'off">缺失')+'</span> 高清合并 <span class="badge '+(c.ffmpeg?'on">✓':'off">无ffmpeg')+'</span> YouTube 运行时 <span class="badge '+(c.jsRuntime?'on">✓':'off">缺失')+'</span> 代理 <span class="badge '+(c.proxy?'on">已连 '+esc(c.proxyPort||''):'off">未开')+'</span><br>抖音使用隔离游客通道；小红书公开通道优先，受限时自动只读浏览器登录状态且不保存 Cookie。</details>';}
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
-function render(list){$('#clearHistory').disabled=!list.some(j=>j.status!=='running');$('#jobs').innerHTML=list.length?list.map(j=>{
+function render(list){$('#clearHistory').disabled=list.some(j=>j.status==='running');$('#jobs').innerHTML=list.length?list.map(j=>{
   const running=(j.phase?esc(j.phase)+' · ':'')+j.pct.toFixed(1)+'% '+(j.speed?'· '+esc(j.speed):'')+' '+(j.eta&&j.eta!=='Unknown'?'ETA '+esc(j.eta):'');
-  const st=j.status==='done'?'<span class="st-done">下载好了'+(j.note?' · '+esc(j.note):'')+'</span>':j.status==='error'?'<span class="st-err">下载失败</span>':running;
-  return '<div class="job '+esc(j.status)+'"><div class="name">'+esc(j.name)+'</div><div class="bar"><i style="width:'+j.pct+'%"></i></div><div class="meta"><span>'+st+'</span>'+(j.status==='done'?'<a href="#" data-reveal-job="'+esc(j.id)+'">打开文件所在位置</a>':j.status==='error'?'<a href="#" data-retry-job="'+esc(j.id)+'">再试一次</a>':'')+'</div>'+(j.err?'<div class="err">'+esc(j.err)+'</div>':'')+'</div>';
+  const ahead=Math.max(0,(j.queuePos||1)-1);
+  const st=j.status==='done'?'<span class="st-done">下载好了'+(j.note?' · '+esc(j.note):'')+'</span>':j.status==='staged'?'<span class="st-warn">下载好了，未搬移</span>':j.status==='error'?'<span class="st-err">下载失败</span>':j.status==='queued'?'<span class="st-queue">'+esc(j.phase||'排队中')+' · 前面还有 '+ahead+' 个任务</span>':running;
+  const detail=j.status==='staged'?(j.note?'<div class="warn">'+esc(j.note)+'</div>':''):(j.err?'<div class="err">'+esc(j.err)+'</div>':'');
+  const action=j.status==='done'||j.status==='staged'?'<a href="#" data-reveal-job="'+esc(j.id)+'">打开文件所在位置</a>':j.status==='error'?'<a href="#" data-retry-job="'+esc(j.id)+'">再试一次</a>':'';
+  return '<div class="job '+esc(j.status)+'"><div class="name">'+esc(j.name)+'</div><div class="bar"><i style="width:'+j.pct+'%"></i></div><div class="meta"><span>'+st+'</span>'+action+'</div>'+detail+'</div>';
 }).join(''):'<div class="empty">还没有下载记录，贴一个链接试试。</div>';$('#jobs').querySelectorAll('[data-reveal-job]').forEach(a=>a.addEventListener('click',e=>{e.preventDefault();api('/api/reveal',{id:a.dataset.revealJob});}));
 $('#jobs').querySelectorAll('[data-retry-job]').forEach(a=>a.addEventListener('click',async e=>{e.preventDefault();if(a.dataset.busy)return;a.dataset.busy='1';a.textContent='正在重试…';try{await api('/api/retry',{id:a.dataset.retryJob});tick();}catch(error){const field=$('#formErr');field.textContent=error.message;field.classList.add('show');a.textContent='重试';delete a.dataset.busy;}}));}
 $('#clearHistory').onclick=async()=>{const btn=$('#clearHistory');if(btn.disabled)return;btn.disabled=true;btn.textContent='正在清空…';try{await api('/api/clear-history',{});await tick();}catch(error){const field=$('#formErr');field.textContent=error.message||'清空记录失败';field.classList.add('show');}finally{btn.textContent='清空记录（不会删视频）';}};
-async function tick(){const l=await api('/api/jobs');render(l);if(l.some(j=>j.status==='running'))setTimeout(tick,800);else setTimeout(tick,3000);}
+async function refreshDir(){try{const c=await api('/api/config');if(c&&c.dir)$('#dir').textContent=c.dir;}catch{}}
+async function tick(){const l=await api('/api/jobs');render(l);if(document.visibilityState==='visible')refreshDir();if(l.some(j=>j.status==='running'||j.status==='queued'))setTimeout(tick,800);else setTimeout(tick,3000);}
 $('#go').onclick=async()=>{const input=$('#url'),btn=$('#go'),err=$('#formErr'),u=input.value.trim();if(!u)return;err.classList.remove('show');err.textContent='';btn.disabled=true;btn.textContent='正在添加…';try{await api('/api/download',{url:u});input.value='';tick();}catch(e){err.textContent=e.message||'下载任务创建失败';err.classList.add('show');}finally{btn.disabled=false;btn.textContent='开始下载';}};
 $('#url').addEventListener('keydown',e=>{if(e.key==='Enter')$('#go').click();});
 $('#pick').onclick=async()=>{const r=await api('/api/pick-dir',{});if(r.dir)$('#dir').textContent=r.dir;};
@@ -901,24 +1549,42 @@ const SECURITY_HEADERS = {
 };
 const PAGE_CSP = `default-src 'none'; base-uri 'none'; connect-src 'self'; form-action 'none'; frame-ancestors ${FRAME_ANCESTORS}; script-src 'nonce-${PAGE_NONCE}'; style-src 'unsafe-inline'`;
 
+// ── 访问范围：跟随宿主 GUI 的「服务地址 / 端口」──
+// 上游定位是「仅本机访问」，硬编码只认 localhost / 127.0.0.1。嵌入 SelfServer 后
+// 由宿主注入：GUI 开放到哪（含 0.0.0.0 的局域网 IP），这里就允许哪；
+// GUI 只开本机时行为与上游一致。脱离宿主独立运行时用下面的兜底名单。
+function envList(name) {
+  return String(process.env[name] || '').split(',').map(s => s.trim()).filter(Boolean);
+}
+// IPv6 在 URL 里带方括号（[::1]），统一去掉再比较
+const normalizeHost = (value) => String(value || '').toLowerCase().replace(/^\[/, '').replace(/\]$/, '');
+const ALLOWED_HOSTS = envList('SELF_ALLOWED_HOSTS').length
+  ? envList('SELF_ALLOWED_HOSTS').map(normalizeHost)
+  : ['127.0.0.1', 'localhost'];
+const ALLOWED_ORIGINS = envList('SELF_ALLOWED_ORIGINS');
+const BIND_HOST = String(process.env.SELF_BIND_HOST || '').trim();
+
 function isAllowedHost(value) {
-  if (typeof value !== 'string' || !/^(?:localhost|127\.0\.0\.1)(?::\d{1,5})?$/i.test(value)) return false;
-  try {
-    const hostname = new URL(`http://${value}`).hostname.toLowerCase();
-    return hostname === 'localhost' || hostname === '127.0.0.1';
-  } catch {
-    return false;
-  }
+  if (typeof value !== 'string' || !value) return false;
+  let hostname;
+  try { hostname = new URL(`http://${value}`).hostname; } catch { return false; }
+  return ALLOWED_HOSTS.includes(normalizeHost(hostname));
 }
 
-function isAllowedOrigin(value) {
-  if (!value) return true;
-  try {
-    const parsed = new URL(value);
-    return parsed.protocol === 'http:' && parsed.origin === value && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
-  } catch {
-    return false;
+function isAllowedOrigin(value, requestHost) {
+  if (!value) return true;                       // 非浏览器调用（curl 等）不带 Origin
+  let parsed;
+  try { parsed = new URL(value); } catch { return false; }
+  if (parsed.protocol !== 'http:') return false;
+  if (!ALLOWED_ORIGINS.length) {                 // 独立运行：沿用上游的本机限制
+    return parsed.origin === value
+      && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
   }
+  // 1) 宿主注入的来源（主页 iframe）
+  if (ALLOWED_ORIGINS.includes(value)) return true;
+  // 2) 同源：用户「在新标签打开本工具页面」时 Origin 就是它自己的 host:port。
+  //    请求 Host 已被 isAllowedHost 校验过，因此这里不会放宽到外部站点。
+  return !!requestHost && parsed.host.toLowerCase() === String(requestHost).toLowerCase();
 }
 
 function tokenMatches(value) {
@@ -929,7 +1595,9 @@ function tokenMatches(value) {
 
 function publicJob(job) {
   const { id, name, pct, speed, eta, status, err, merging, phase, attempt, note, t } = job;
-  return { id, name, pct, speed, eta, status, err, merging, phase, attempt, note, t };
+  // 排队中的任务把「第几位」算进 phase，前端不必自己数队列
+  const queuePos = status === 'queued' ? pendingQueue.indexOf(id) + 1 : 0;
+  return { id, name, pct, speed, eta, status, err, merging, phase: status === 'queued' ? `排队中 · 第 ${queuePos} 位` : phase, attempt, note, t, queuePos };
 }
 
 function responseHeaders(contentType, extra = {}) {
@@ -1024,12 +1692,18 @@ const server = http.createServer(async (req, res) => {
     return res.end(PAGE);
   }
   if (req.url.startsWith('/favicon')) { res.writeHead(204, SECURITY_HEADERS); return res.end(); }
+  // 每次都以磁盘配置为准：宿主可能在运行中改写下载目录与白名单
+  if (req.url.startsWith('/api/')) reloadConf();
   if (req.method === 'GET' && req.url === '/api/config') return json(res, {
     app: APP_ID,
     build: BUILD_ID,
     instance: INSTANCE_ID,
     pid: process.pid,
     dir: conf.dir,
+    cookiesFile: hasCookieFile(),
+    boot: BOOT_ID,
+    dirWritable: dirWritable(),
+    relay: !!RELAY_URL,
     ytdlp: !!YTDLP_CMD,
     ffmpeg: !!FFMPEG,
     jsRuntime: !!JS_NODE,
@@ -1040,11 +1714,17 @@ const server = http.createServer(async (req, res) => {
   });
   if (req.method === 'GET' && req.url === '/api/jobs') return json(res, [...jobs.values()].sort((a, b) => b.t - a.t).slice(0, 30).map(publicJob));
   if (req.method !== 'POST') return json(res, { err: 'bad' }, 404);
-  if (!isAllowedOrigin(req.headers.origin)
-      || (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin')
-      || !tokenMatches(req.headers['x-video-downloader-token'])) {
+  // 跨站防护靠「Origin 白名单 + 每进程 token」：token 只存在于本工具自己的页面里，
+  // 外部站点既拿不到也无法跨源读取，因此不能再要求 Sec-Fetch-Site 为 same-origin
+  // —— 宿主把本工具嵌在页面内（同机不同端口、甚至局域网 IP）都会被误判。
+  if (!isAllowedOrigin(req.headers.origin, req.headers.host)) {
     req.resume();
-    return json(res, { err: 'forbidden request' }, 403);
+    return json(res, { err: 'forbidden request：当前页面的来源不在允许列表内' }, 403);
+  }
+  if (!tokenMatches(req.headers['x-video-downloader-token'])) {
+    req.resume();
+    // 最常见的原因：服务重启后 token 变了，而宿主内嵌的页面还拿着旧 token
+    return json(res, { err: 'forbidden request：页面已过期（服务重启过），请刷新本页面' }, 403);
   }
   if (!/^application\/json(?:\s*;|$)/i.test(String(req.headers['content-type'] || ''))) {
     req.resume();
@@ -1056,14 +1736,15 @@ const server = http.createServer(async (req, res) => {
   if (req.url === '/api/retry') {
     const previous = typeof b.id === 'string' ? jobs.get(b.id) : null;
     if (!previous || previous.status !== 'error') return json(res, { err: '没有找到可重试的失败任务' }, 400);
-    for (const j of jobs.values()) if (j.url === previous.url && j.status === 'running') return json(res, { id: j.id, note: '已在下载中' });
+    for (const j of jobs.values()) if (j.url === previous.url && isActive(j)) return json(res, { id: j.id, note: '已在下载中' });
     return json(res, { id: newJob(previous.url, previous.dir).id });
   }
   if (req.url === '/api/clear-history') {
     let cleared = 0;
     for (const [id, job] of jobs) {
+      // 进行中的任务不能删；排队中的可以，清空记录即取消排队
       if (job.status !== 'running') {
-        jobs.delete(id);
+        dropJob(id);
         cleared++;
       }
     }
@@ -1084,24 +1765,35 @@ const server = http.createServer(async (req, res) => {
     if (isXiaohongshuUrl(url)) {
       try { url = await resolveXiaohongshuUrl(url); } catch {}
     }
-    for (const j of jobs.values()) if (j.url === url && j.status === 'running') return json(res, { id: j.id, note: '已在下载中' });  // 去重:同链接正在下就不重复起
+    for (const j of jobs.values()) if (j.url === url && isActive(j)) return json(res, { id: j.id, note: '已在下载中' });  // 去重:同链接正在下或已排队就不重复起
+    reloadConf();                                            // 以磁盘目录为准,避免用到宿主刚改过之前的旧值
     return json(res, { id: newJob(url, conf.dir).id });
   }
   if (req.url === '/api/pick-dir') {
     // 异步 spawn:选择框会一直开着直到用户操作,若用 spawnSync 会阻塞整个单线程服务(下载全假卡)
+    // 目录名可能含中文,而 PowerShell 5.1 默认按 GBK 输出,按 utf8 解码会得到乱码目录
+    // (乱码目录建不出来,后续任务就会报「保存目录无法写入」),因此让 PowerShell 输出 Base64。
     const c = IS_WIN
-      ? [path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-STA', '-NoProfile', '-Command', "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding; Add-Type -AssemblyName System.Windows.Forms; $f=New-Object System.Windows.Forms.FolderBrowserDialog; if($f.ShowDialog() -eq 'OK'){Write-Output $f.SelectedPath}"]]
+      ? [path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-STA', '-NoProfile', '-Command', "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding; Add-Type -AssemblyName System.Windows.Forms; $f=New-Object System.Windows.Forms.FolderBrowserDialog; if($f.ShowDialog() -eq 'OK'){[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($f.SelectedPath)))}"]]
       : ['osascript', ['-e', 'POSIX path of (choose folder with prompt "选择视频保存位置")']];
     const ch = spawn(c[0], c[1], { windowsHide: true });
     let out = '';
     ch.stdout.on('data', (d) => (out += d.toString('utf8')));
     ch.on('error', () => json(res, { dir: null }));
     ch.on('close', (code) => {
-      const dir = out.trim();
-      if (code === 0 && dir) {
+      const raw = out.trim();
+      if (code === 0 && raw) {
+        // Windows 分支输出的是 Base64；解不出有效目录时回退按明文处理
+        let dir = raw;
+        if (/^[A-Za-z0-9+/=]+$/.test(raw)) {
+          const decoded = Buffer.from(raw, 'base64').toString('utf8');
+          if (decoded && fs.existsSync(decoded)) dir = decoded;
+        }
+        if (!fs.existsSync(dir)) { json(res, { err: '没有获得有效的目录路径，请重试' }, 400); return; }
         // SelfServer 内嵌版：白名单存在时，界面里的目录选择器也不允许越界。
         if (!isDirAllowed(dir)) { json(res, { err: '该目录不在允许的目录范围内，请在宿主页面中重新选择' }, 403); return; }
-        try { const updated = { ...conf, dir: dir.replace(/\/$/, '') }; saveConf(updated); conf = updated; json(res, { dir: conf.dir }); }
+        // 选目录期间宿主可能已改过配置，先重读再合并，避免把旧白名单写回磁盘
+        try { const updated = { ...reloadConf(), dir: dir.replace(/[\\/]$/, '') }; saveConf(updated); conf = updated; json(res, { dir: conf.dir }); }
         catch { json(res, { err: '无法保存目录设置，请确认程序目录可写' }, 500); }
       }
       else json(res, { dir: null });
@@ -1116,7 +1808,7 @@ const server = http.createServer(async (req, res) => {
       showDir = true;
     } else {
       const job = jobs.get(String(b.id || ''));
-      if (!job || job.status !== 'done') return json(res, { err: '没有找到已完成的下载任务' }, 404);
+      if (!job || (job.status !== 'done' && job.status !== 'staged')) return json(res, { err: '没有找到已完成的下载任务' }, 404);
       target = job.file || job.dir;
     }
     if (!target) return json(res, { err: '没有可打开的路径' }, 404);
@@ -1183,8 +1875,23 @@ function listen(port, tries) {
       openBrowser(url);
     });
   }
-  server.listen(port, '127.0.0.1', onListening);
+  // 监听地址同样跟随宿主：GUI 填 0.0.0.0 就对外监听，只填 127.0.0.1 则仅本机。
+  // 空值按 Node 默认（全部接口）处理，宿主未注入时保持上游的 127.0.0.1。
+  const bindHost = BIND_HOST && BIND_HOST !== '*' ? BIND_HOST : (BIND_HOST ? '0.0.0.0' : '127.0.0.1');
+  server.listen(port, bindHost, onListening);
 }
+// 任何未被接住的 Promise 拒绝都不允许终止进程：下载任务里的异常应该只让
+// 那一个任务失败，否则整个下载服务会闪退、主页 iframe 变成 ERR_CONNECTION_REFUSED。
+process.on('unhandledRejection', (reason) => {
+  console.log(`[unhandledRejection] ${(reason && reason.stack) || reason}`);
+  for (const job of jobs.values()) {
+    if (job.status === 'running') onJobCrash(job, reason instanceof Error ? reason : new Error(String(reason)));
+  }
+});
+process.on('uncaughtException', (error) => {
+  console.log(`[uncaughtException] ${(error && error.stack) || error}`);
+});
+
 if (require.main === module) {
   const configuredPort = Number(process.env.PORT);
   const hasConfiguredPort = Number.isInteger(configuredPort) && configuredPort >= 1024 && configuredPort <= 65535;
@@ -1195,5 +1902,9 @@ module.exports = {
   inspectMedia, isXiaohongshuUrl, resolveXiaohongshuUrl,
   extractDouyinVideoId, getDouyinVideoInfo, isDouyinMediaUrl, newJob, isAllowedHost, isAllowedOrigin,
   publicJob, MAX_JSON_BODY, BUILD_ID, INSTANCE_ID, finishVideoJob,
-  isDirAllowed, APP_ID,
+  isDirAllowed, APP_ID, douyinCookieBrowsers, readDefaultBrowserProgId, hasCookieFile,
+  // 供测试脚本验证「同时最多 3 个、超出排队」这条调度规则
+  MAX_PARALLEL_DOWNLOADS, queueDepth, runningCount, pumpQueue,
+  // 供测试脚本验证「成品存在时不得报失败」这条判定
+  findStagedProduct, markStaged, finishDouyinError, cleanupAfterSuccess,
 };
