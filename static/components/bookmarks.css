@@ -31,6 +31,12 @@
     background: rgba(0, 0, 0, 0.05);
     color: var(--text);
 }
+/* hidden 属性必须能压过组件自身的 display。
+   浏览器默认的 [hidden]{display:none} 会被 .bookmarks-tree{display:flex} 覆盖，
+   导致切换视图时标签墙与列表同时显示。 */
+.bookmarks-tree[hidden],
+.bookmarks-list[hidden] { display: none; }
+
 .bookmarks-tree {
     padding: 14px 16px;
     display: flex;
