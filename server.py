@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import socket
+import threading
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -43,6 +44,8 @@ from everything_handler import (
 )
 from utils import json_dumps, now_ms, sanitize_uid
 from video_module import VideoDownloaderManager
+import favicon
+
 
 
 # Make sure the standard SVG MIME type ("image/svg+xml", per RFC 6831) is
@@ -860,61 +863,10 @@ class Handler(BaseHTTPRequestHandler):
             return "image/svg+xml"
         return None
 
-    def _resolve_favicon_urls(self, url: str) -> List[str]:
-        parsed = urllib.parse.urlparse(url)
-        if not parsed.scheme or not parsed.netloc:
-            return []
-        base = f"{parsed.scheme}://{parsed.netloc}"
-        candidates = [f"{base}/favicon.ico"]
-
-        html = self._download_url(url)
-        if html:
-            try:
-                text = html.decode("utf-8", errors="ignore")
-            except Exception:
-                text = ""
-            matches = re.findall(
-                r'<link[^>]*(?:rel=["\'](?:icon|shortcut icon|apple-touch-icon)["\'][^>]*href=["\']([^"\'>\s]+)|href=["\']([^"\'>\s]+)["\'][^>]*rel=["\'](?:icon|shortcut icon|apple-touch-icon)["\'])[^>]*>',
-                text,
-                re.IGNORECASE,
-            )
-            for m in matches:
-                href = m[0] or m[1]
-                candidates.append(urllib.parse.urljoin(url, href))
-        return candidates
-
-    def _google_favicon_url(self, url: str) -> Optional[str]:
-        parsed = urllib.parse.urlparse(url)
-        if not parsed.netloc:
-            return None
-        return f"https://www.google.com/s2/favicons?domain={parsed.netloc}&sz=64"
-
-    def _cache_favicon(self, url: str, user: dict) -> Optional[Path]:
-        # Per-user favicon cache under data/images/{uid}/favicons/
-        user_favicon_dir = self.app.config.images_dir / user["uid"] / "favicons"
-        user_favicon_dir.mkdir(parents=True, exist_ok=True)
-        cache_key = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
-
-        for favicon_url in self._resolve_favicon_urls(url):
-            data = self._download_url(favicon_url, max_size=512 * 1024)
-            if data and self._is_valid_image(data):
-                mime = self._image_mime_from_bytes(data)
-                ext = FILE_TYPE_EXTENSIONS.get(mime, "ico")
-                cache_path = user_favicon_dir / f"{cache_key}.{ext}"
-                cache_path.write_bytes(data)
-                return cache_path
-
-        # Fallback to Google's favicon service
-        google_url = self._google_favicon_url(url)
-        if google_url:
-            data = self._download_url(google_url, max_size=512 * 1024)
-            if data and self._is_valid_image(data):
-                mime = self._image_mime_from_bytes(data) or "image/png"
-                ext = FILE_TYPE_EXTENSIONS.get(mime, "png")
-                cache_path = user_favicon_dir / f"{cache_key}.{ext}"
-                cache_path.write_bytes(data)
-                return cache_path
-        return None
+    def _cache_favicon(self, url: str, user: dict, force: bool = False) -> Optional[Path]:
+        # 抓取逻辑在 favicon 模块里：短超时 + 并发尝试 + 总预算 + 失败冷却。
+        # 这里只做「本用户缓存目录」定位，便于同步调用方沿用原有签名。
+        return favicon.cache_favicon(url, self.app.config.images_dir, user["uid"], force=force)
 
     def api_favicon(self, query: str):
         params = urllib.parse.parse_qs(query)
@@ -965,13 +917,31 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
-        # Priority 3: fetch and cache to the user's folder
-        cache_path = self._cache_favicon(url, user)
-        if cache_path:
-            mime = self._image_mime_from_bytes(cache_path.read_bytes())
-            self._send_file(cache_path, content_type=mime, cache_seconds=0)
-        else:
+        # Priority 3: not cached yet.
+        # Default: fetch in the background and fail fast, so rendering a list of
+        # dozens of bookmarks does not hold every request for several seconds.
+        # wait=1 is for the explicit "refresh icon" action, where the user is
+        # deliberately asking for the fetch to happen now.
+        if params.get("wait", ["0"])[0] in ("1", "true", "yes"):
+            cache_path = self._cache_favicon(url, user, force=True)
+            if cache_path is not None:
+                mime = self._image_mime_from_bytes(cache_path.read_bytes())
+                self._send_file(cache_path, content_type=mime, cache_seconds=0)
+                return
             self.send_error(404)
+            return
+
+        # Do not claim() here: cache_favicon() claims internally, and claiming
+        # twice would make the second call see its own in-flight marker and bail
+        # out, so the fetch would never actually run. Threads may pile up, but
+        # the internal claim collapses them to a single real fetch per URL.
+        if not favicon.is_cooling_down(url):
+            threading.Thread(
+                target=self._favicon_backfill,
+                args=(user["uid"], url, 0),
+                daemon=True,
+            ).start()
+        self.send_error(404)
 
     def api_update_user(self, uid: str):
         user = self._require_user()
@@ -1050,16 +1020,11 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 title = urllib.parse.urlparse(url).netloc or url
 
-        # 自动索取并绑定本地 favicon，避免“自动索取的图标没有引用缓存”而被清理误删
+        # 站点图标改为后台补齐：抓取最坏要好几秒，绝不能压在「添加书签」这个请求上。
+        # 未指定图标、或给的是外链/接口地址时，建完书签立刻返回，抓到后再回填。
         icon = data.get("icon", "")
-        if not icon or icon.startswith(("http://", "https://", "/api/favicon")):
-            try:
-                cache_path = self._cache_favicon(url, user)
-                if cache_path:
-                    rel = cache_path.relative_to(self.app.config.images_dir)
-                    icon = f"/data/images/{rel.as_posix()}"
-            except Exception:
-                pass
+        need_icon = not icon or icon.startswith(("http://", "https://", "/api/favicon"))
+        icon = "" if need_icon else icon
 
         bid = self.app.db.create_bookmark(
             user["uid"],
@@ -1070,6 +1035,30 @@ class Handler(BaseHTTPRequestHandler):
             data.get("sort_order", 0),
         )
         self._send_json(200, {"success": True, "id": bid}, self._extra_headers() or None)
+
+        if need_icon:
+            threading.Thread(
+                target=self._favicon_backfill,
+                args=(user["uid"], url, bid),
+                daemon=True,
+            ).start()
+
+    def _favicon_backfill(self, uid: str, url: str, bid: int) -> None:
+        """
+        后台抓图标。
+
+        bid > 0：新建书签时调用，抓到后把 icon 回填到该条记录。
+        bid == 0：由 /api/favicon 触发的补抓，此时不回填记录——缓存文件已经写进
+        用户目录，下次请求 /api/favicon 就能命中，前端重试即可拿到图标。
+        """
+        try:
+            cache_path = favicon.cache_favicon(url, self.app.config.images_dir, uid)
+            if cache_path is None or not bid:
+                return
+            rel = cache_path.relative_to(self.app.config.images_dir)
+            self.app.db.update_bookmark(uid, bid, {"icon": f"/data/images/{rel.as_posix()}"})
+        except Exception:
+            pass
 
     def api_update_bookmark(self, bid: str):
         user = self._require_user()
@@ -2025,7 +2014,25 @@ class Handler(BaseHTTPRequestHandler):
             return self.app.config.get_mount_points()
         if user.get("is_guest"):
             return self.app.config.get_anonymous_mount_points()
-        return self.app.db.get_user_mount_points(user["uid"])
+        # 用户绑定只允许来自全局池；全局里已删除的条目视为失效，不再下发，
+        # 避免「GUI 已删除、主页仍显示」的历史残留。失效条目可在管理后台解绑。
+        pool = self.app.config.get_mount_points()
+        mounts = self.app.db.get_user_mount_points(user["uid"])
+        return {n: p for n, p in mounts.items() if pool.get(n) == p}
+
+    def _all_known_mount_paths(self) -> list:
+        """全局 + 匿名 + 所有用户已分配的挂载点路径。
+
+        下载模块的白名单只允许这些路径，用于把已从挂载点里删掉的目录清理掉，
+        否则删掉的目录仍能通过模块的白名单校验继续被写入。
+        """
+        paths = list(self.app.config.get_mount_points().values())
+        paths += list(self.app.config.get_anonymous_mount_points().values())
+        try:
+            paths += self.app.db.get_all_user_mount_points()
+        except Exception:
+            pass
+        return [p for p in paths if p]
 
 
     def _send_file_stream(self, file_path: Path, content_type: Optional[str] = None, as_attachment: bool = False, filename: Optional[str] = None):
@@ -2342,7 +2349,8 @@ class Handler(BaseHTTPRequestHandler):
             # 在轮询里写盘会让多用户互相覆盖并产生每秒级磁盘写入。
             state = self.app.video.status(self._get_mount_points_for_user(user))
             state["success"] = True
-            self._send_json(200, state, self._extra_headers() or None)
+            # 状态随挂载点配置实时变化，禁止缓存，避免删掉挂载点后仍显示旧值
+            self._send_json(200, state, (self._extra_headers() or []) + [("Cache-Control", "no-store")])
         else:
             self.send_error(404)
 
@@ -2351,7 +2359,7 @@ class Handler(BaseHTTPRequestHandler):
         if not user:
             self._send_error(401, "未登录")
             return
-        result = self.app.video.start(self._get_mount_points_for_user(user))
+        result = self.app.video.start(self._get_mount_points_for_user(user), self._all_known_mount_paths())
         self._send_json(200 if result.get("ok") else 500, {"success": bool(result.get("ok")), **result},
                         self._extra_headers() or None)
 
@@ -2374,7 +2382,7 @@ class Handler(BaseHTTPRequestHandler):
         if path and not is_path_safe(path, mount_points):
             self._send_error(403, "该目录不在你可见的挂载点范围内")
             return
-        result = self.app.video.set_download_dir(path, mount_points)
+        result = self.app.video.set_download_dir(path, mount_points, self._all_known_mount_paths())
         self._send_json(200 if result.get("ok") else 400, {"success": bool(result.get("ok")), **result},
                         self._extra_headers() or None)
 
@@ -2485,12 +2493,14 @@ class Handler(BaseHTTPRequestHandler):
             self._send_error(400, "mounts 必须是对象")
             return
         global_pool = self.app.config.get_mount_points()
+        # 只接受仍在全局池里的条目：前端提交的失效条目会被这里丢弃，等于解绑
         filtered = {}
         for name, path in mounts.items():
             if name in global_pool and global_pool[name] == path:
                 filtered[name] = path
+        dropped = len([n for n in mounts if n not in filtered])
         self.app.db.set_user_mount_points(uid, filtered)
-        self._send_json(200, {"success": True})
+        self._send_json(200, {"success": True, "dropped_stale": dropped})
 
     def api_admin_delete_user(self, uid: str):
         admin = require_admin(self.app.db, self.headers.get("Cookie"))

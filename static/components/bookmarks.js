@@ -1,6 +1,30 @@
 const BOOKMARKS_COLLAPSE_KEY = 'selfserver.bookmarks.collapsed';
 const BOOKMARKS_VIEW_KEY = 'selfserver.bookmarks.view';
 
+/**
+ * 站点图标。服务端对未缓存的图标是「后台抓取 + 立即 404」的，所以首帧拿不到图
+ * 是正常情况：隐藏图标并在稍后重试一次，届时缓存已就绪。
+ */
+function faviconImg(bookmark) {
+    const img = document.createElement('img');
+    img.alt = '';
+    img.src = bookmark.icon || ('/api/favicon?url=' + encodeURIComponent(bookmark.url));
+    img.onerror = () => {
+        if (img.dataset.retried) {
+            img.style.visibility = 'hidden';
+            return;
+        }
+        img.dataset.retried = '1';
+        img.style.visibility = 'hidden';
+        setTimeout(() => {
+            img.style.visibility = '';
+            // 加时间戳绕过浏览器对 404 响应的缓存
+            img.src = '/api/favicon?url=' + encodeURIComponent(bookmark.url) + '&_=' + Date.now();
+        }, 2500);
+    };
+    return img;
+}
+
 class BookmarksManager {
     constructor(app) {
         this.app = app;
@@ -285,10 +309,7 @@ class BookmarksManager {
         el.target = '_blank';
         el.dataset.bookmarkId = bookmark.id;
 
-        const icon = document.createElement('img');
-        icon.src = bookmark.icon || `/api/favicon?url=${encodeURIComponent(bookmark.url)}`;
-        icon.onerror = () => { icon.style.visibility = 'hidden'; };
-        icon.alt = '';
+        const icon = faviconImg(bookmark);
         const name = document.createElement('span');
         name.className = 'bookmark-list-name';
         name.textContent = bookmark.title;
@@ -549,9 +570,7 @@ class BookmarksManager {
                 this.handleBookmarkItemDrop(e, folderId, 'bookmark', bookmark.id, el);
             };
         }
-        const icon = document.createElement('img');
-        icon.src = bookmark.icon || `/api/favicon?url=${encodeURIComponent(bookmark.url)}`;
-        icon.onerror = () => { icon.style.visibility = 'hidden'; };
+        const icon = faviconImg(bookmark);
         const title = document.createElement('span');
         title.textContent = bookmark.title;
         el.append(icon, title);
@@ -939,12 +958,8 @@ class BookmarksManager {
                 return;
             }
         } else if (!icon && url) {
-            // 触发服务端缓存网页图标，避免目标站点不可达时无法显示
-            try {
-                await fetch(`/api/favicon?url=${encodeURIComponent(url)}`, { credentials: 'same-origin' });
-            } catch (err) {
-                // 缓存失败不影响保存，后续显示时仍会尝试从该接口读取
-            }
+            // 不预热图标：服务端在保存后会自行后台抓取，这里等待只会拖慢保存。
+            // 列表首次渲染拿不到图是正常的，faviconImg 会稍后重试。
             icon = `/api/favicon?url=${encodeURIComponent(url)}`;
         }
 
@@ -1165,7 +1180,9 @@ class BookmarksManager {
     async refreshBookmarkIcon(bookmark) {
         if (!bookmark || !bookmark.url) return;
         this.app.showToast('正在刷新图标...');
-        await fetch(`/api/favicon?url=${encodeURIComponent(bookmark.url)}`, { credentials: 'same-origin' });
+        // wait=1：用户主动点的，等待抓取真的完成（服务端会忽略失败冷却）
+        await fetch(`/api/favicon?url=${encodeURIComponent(bookmark.url)}&wait=1`,
+                    { credentials: 'same-origin' }).catch(() => {});
         this.render();
         this.app.showToast('图标已刷新');
     }
@@ -1173,13 +1190,15 @@ class BookmarksManager {
     async refreshAllIcons() {
         if (!this.bookmarks || this.bookmarks.length === 0) return;
         this.app.showToast('正在批量刷新图标...');
-        for (const b of this.bookmarks) {
-            if (b.url) {
-                await fetch(`/api/favicon?url=${encodeURIComponent(b.url)}`, { credentials: 'same-origin' });
-            }
-        }
-        this.render();
-        this.app.showToast('所有图标已刷新');
+        // 不逐个等待：串行下来每个站点都可能耗掉整个超时预算，几十个书签要等很久。
+        // 改为并发触发后台抓取，稍后重渲染，图标会陆续到位。
+        const urls = this.bookmarks.filter(b => b.url).map(b => b.url);
+        urls.forEach(url => {
+            fetch(`/api/favicon?url=${encodeURIComponent(url)}&wait=1`,
+                  { credentials: 'same-origin' }).catch(() => {});
+        });
+        this.app.showToast('已开始后台刷新图标，稍后自动显示');
+        setTimeout(() => this.render(), 3000);
     }
 
     _bindEvents() {
