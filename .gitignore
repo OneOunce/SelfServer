@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# 运行时数据（含 site.db 与 config.ini 中的密码，禁止入库）
+data/
+data_test/
+data_test_*/
+upload/
+*.db
+*.sqlite
+
+# 本地文档留存（按项目约定不入库）
+docs/
+
+# 编辑器与系统噪音
+.vscode/
+.idea/
+.trae/
+.obsidian/
+.workbuddy/
+desktop.ini
+Thumbs.db
+
+# 隔离与禁入目录
+.isolation/
+.KEEPOUT/
+
+# 模块运行组件与本地配置
+video-downloader/bin/
+video-downloader/config.json
+video-downloader/dist/
