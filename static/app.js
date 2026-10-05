@@ -297,6 +297,8 @@ const app = {
     bindMain() {
         const menuAdmin = document.getElementById('menu-admin');
         if (menuAdmin) menuAdmin.onclick = (e) => { e.preventDefault(); e.stopPropagation(); window.open('/admin/', '_blank'); };
+        const menuVideo = document.getElementById('menu-video');
+        if (menuVideo) menuVideo.onclick = (e) => { e.preventDefault(); e.stopPropagation(); window.open('/video/', '_blank'); };
         document.getElementById('menu-settings').onclick = (e) => { e.preventDefault(); e.stopPropagation(); this.openSettings(); };
         document.getElementById('menu-clear-cache').onclick = (e) => { e.preventDefault(); e.stopPropagation(); this.clearCache(); };
         document.getElementById('menu-backup').onclick = (e) => { e.preventDefault(); e.stopPropagation(); this.backupUserData(); };

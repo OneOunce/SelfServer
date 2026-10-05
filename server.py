@@ -42,6 +42,7 @@ from everything_handler import (
     search_files,
 )
 from utils import json_dumps, now_ms, sanitize_uid
+from video_module import VideoDownloaderManager
 
 
 # Make sure the standard SVG MIME type ("image/svg+xml", per RFC 6831) is
@@ -279,6 +280,7 @@ class AppContext:
         self.favicon_dir = config.data_dir / "favicons"
         self.favicon_dir.mkdir(parents=True, exist_ok=True)
         self.started_at = datetime.datetime.now()
+        self.video = VideoDownloaderManager(self)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -437,6 +439,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.api_get_user(path[len("/api/users/"):])
             elif path.startswith("/everything/"):
                 self.handle_everything(path, parsed.query)
+            elif path.startswith("/video/"):
+                self.handle_video(path, parsed.query)
             elif path.startswith("/admin/"):
                 self.handle_admin(path, parsed.query)
             else:
@@ -502,6 +506,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.api_backup_user_data()
             elif path == "/everything/api/upload":
                 self.api_everything_upload()
+            elif path == "/video/api/start":
+                self.api_video_start()
+            elif path == "/video/api/stop":
+                self.api_video_stop()
+            elif path == "/video/api/directory":
+                self.api_video_directory()
             elif path.startswith("/admin/api/users/"):
                 rest = path[len("/admin/api/users/"):]
                 if "/" in rest:
@@ -2305,6 +2315,90 @@ class Handler(BaseHTTPRequestHandler):
                         pass
                 uploaded.append({"name": dest.name, "path": str(dest)})
         self._send_json(200, {"success": True, "uploaded": uploaded}, self._extra_headers() or None)
+
+    # --- 视频下载模块（可拆卸，缺失时全部降级） ---
+
+    def _video_user(self) -> Optional[dict]:
+        """/video/ 下的所有接口都要求真实登录用户，游客与未登录一律拒绝。"""
+        user = self._require_user()
+        if not user or user.get("is_guest"):
+            return None
+        return user
+
+    def handle_video(self, path: str, query: str):
+        user = self._video_user()
+        if not user:
+            if path == "/video/" or path == "/video/index.html":
+                # 页面未登录时回主页（首页有登录入口），比直接抛 401 更可用
+                self.send_response(302)
+                self.send_header("Location", "/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self._send_error(401, "未登录")
+            return
+
+        if path == "/video/" or path == "/video/index.html":
+            self._serve_static_subdir("video/index.html")
+            return
+
+        if path.endswith((".html", ".js", ".css", ".ico", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp")):
+            rel = path[1:]
+            if rel.startswith("video/"):
+                self._serve_static_subdir(rel)
+            else:
+                self.send_error(404)
+            return
+
+        if path == "/video/api/status":
+            self.api_video_status(user)
+        else:
+            self.send_error(404)
+
+    def api_video_status(self, user: dict):
+        manager = self.app.video
+        mount_points = self._get_mount_points_for_user(user)
+        # 每次查看都把当前用户的挂载点同步为模块白名单，防止越界下载
+        try:
+            manager.sync_allowed_dirs(mount_points)
+        except Exception:
+            pass
+        state = manager.status(mount_points)
+        state["success"] = True
+        self._send_json(200, state, self._extra_headers() or None)
+
+    def api_video_start(self):
+        user = self._video_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        result = self.app.video.start(self._get_mount_points_for_user(user))
+        self._send_json(200 if result.get("ok") else 500, {"success": bool(result.get("ok")), **result},
+                        self._extra_headers() or None)
+
+    def api_video_stop(self):
+        if not self._video_user():
+            self._send_error(401, "未登录")
+            return
+        result = self.app.video.stop()
+        self._send_json(200 if result.get("ok") else 409, {"success": bool(result.get("ok")), **result},
+                        self._extra_headers() or None)
+
+
+    def api_video_directory(self):
+        user = self._video_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        mount_points = self._get_mount_points_for_user(user)
+        data = self._read_json()
+        path = str(data.get("path") or "").strip()
+        if path and not is_path_safe(path, mount_points):
+            self._send_error(403, "该目录不在你可见的挂载点范围内")
+            return
+        result = self.app.video.set_download_dir(path, mount_points)
+        self._send_json(200 if result.get("ok") else 400, {"success": bool(result.get("ok")), **result},
+                        self._extra_headers() or None)
 
     def handle_admin(self, path: str, query: str):
         admin = require_admin(self.app.db, self.headers.get("Cookie"))

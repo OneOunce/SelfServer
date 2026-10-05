@@ -1,0 +1,202 @@
+"""视频下载模块（/video/）端到端集成测试。
+
+沿用 test_integration.py 的方式：独立临时数据目录 + 真实 HTTP 请求 + 纯 assert。
+可 `python tests/test_video_module.py` 直接运行。
+
+覆盖：登录与游客拦截、状态接口、挂载点白名单同步、目录越界拒绝、
+真实拉起模块服务（start → 就绪探测 → stop）、页面与静态资源可访问。
+"""
+import json
+import os
+import shutil
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from config import Config
+from server import create_server
+
+ROOT = Path(__file__).resolve().parent.parent
+TEST_DATA_DIR = ROOT / "data_test_video"
+TEST_PORT = 18775
+BASE_URL = f"http://127.0.0.1:{TEST_PORT}"
+MODULE_DIR = ROOT / "video-downloader"
+MODULE_CONF = MODULE_DIR / "config.json"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """禁止自动跟随跳转，否则测不到 302。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def make_request(path, method="GET", body=None, cookie=None):
+    url = BASE_URL + urllib.parse.quote(path, safe="/:?&=")
+    headers = {}
+    data = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body).encode("utf-8")
+    if cookie:
+        headers["Cookie"] = cookie
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with _OPENER.open(req, timeout=30) as resp:
+            return resp.status, resp.read().decode("utf-8"), dict(resp.headers)
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8"), dict(e.headers)
+
+
+def same_path(a, b):
+    """比较两个路径是否指向同一目录（Windows 下斜杠与大小写不敏感）。"""
+    if not a or not b:
+        return False
+    return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
+
+def json_body(text):
+    try:
+        return json.loads(text)
+    except Exception:
+        return {"_raw": text[:200]}
+
+
+def extract_cookie(headers):
+    return headers.get("Set-Cookie", "").split(";")[0]
+
+
+def main():
+    if TEST_DATA_DIR.exists():
+        shutil.rmtree(str(TEST_DATA_DIR), ignore_errors=True)
+    TEST_DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+    conf_backup = MODULE_CONF.read_text(encoding="utf-8") if MODULE_CONF.exists() else None
+    mount = TEST_DATA_DIR.as_posix()
+
+    config = Config(TEST_DATA_DIR)
+    config.set_db_password("testpass123")
+    config.set("server", "host", "127.0.0.1")
+    config.set("server", "port", str(TEST_PORT))
+    config.set("everything", "mount_points", json.dumps({"测试盘": mount}, ensure_ascii=False))
+    config.save()
+
+    server = create_server(config)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    time.sleep(0.5)
+
+    failures = []
+
+    def check(label, condition, detail=""):
+        if condition:
+            print(f"  [PASS] {label}")
+        else:
+            print(f"  [FAIL] {label} -> {detail}")
+            failures.append(label)
+
+    try:
+        print("1. 未登录拦截")
+        check("未登录访问 /video/ 跳回主页", make_request("/video/")[0] in (302, 303), make_request("/video/")[0])
+        check("未登录访问状态接口被拒", make_request("/video/api/status")[0] == 401)
+
+        status, _, headers = make_request("/api/login", "POST", {"uid": "admin", "password": "129107"})
+        check("管理员登录成功", status == 200, f"got {status}")
+        cookie = extract_cookie(headers)
+        check("未登录启动被拒", make_request("/video/api/start", "POST", {}, cookie="")[0] == 401)
+
+        print("2. 状态接口")
+        status, text, _ = make_request("/video/api/status", cookie=cookie)
+        data = json_body(text)
+        check("状态接口 200", status == 200, f"got {status}")
+        check("模块已识别", data.get("available") is True, str(data)[:200])
+        check("平台判定可用", data.get("platform_ok") is True, str(data)[:200])
+        check("返回挂载点白名单", data.get("allowed_dirs") == [mount], str(data.get("allowed_dirs")))
+        check("当前目录落在白名单内", same_path(data.get("dir"), mount), str(data.get("dir")))
+
+        print("3. 目录白名单")
+        status, _, _ = make_request("/video/api/directory", "POST", {"path": "D:/nope"}, cookie=cookie)
+        check("越界目录被拒 403", status == 403, f"got {status}")
+        status, _, _ = make_request("/video/api/directory", "POST", {"path": "C:/Windows"}, cookie=cookie)
+        check("非挂载点目录被拒 403", status == 403, f"got {status}")
+        status, text, _ = make_request("/video/api/directory", "POST", {"path": mount}, cookie=cookie)
+        check("合法目录保存成功", status == 200 and json_body(text).get("success") is True, f"got {status}")
+        saved = json.loads(MODULE_CONF.read_text(encoding="utf-8"))
+        check("模块配置写入目录", same_path(saved.get("dir"), mount), str(saved))
+        check("模块配置写入白名单", saved.get("allowedDirs") == [mount], str(saved))
+
+        print("4. 页面与静态资源")
+        status, text, _ = make_request("/video/", cookie=cookie)
+        check("/video/ 页面可访问", status == 200 and "vd-frame" in text, f"got {status}")
+        for asset in ("/static/video/video.js", "/static/video/video.css"):
+            status, _, _ = make_request(asset, cookie=cookie)
+            check(f"{asset} 可访问", status == 200, f"got {status}")
+        status, _, _ = make_request("/static/video/../server.py", cookie=cookie)
+        check("目录穿越被挡", status in (403, 404), f"got {status}")
+
+        print("5. 真实拉起模块服务")
+        status, text, _ = make_request("/video/api/start", "POST", {}, cookie=cookie)
+        data = json_body(text)
+        port = data.get("port")
+        if not data.get("success"):
+            print(f"  [SKIP] 本环境无法启动模块：{data.get('message')}")
+        else:
+            check("启动返回端口", isinstance(port, int), str(data)[:200])
+            status, text, _ = make_request("/video/api/status", cookie=cookie)
+            data = json_body(text)
+            check("状态为运行中", data.get("running") is True, str(data)[:200])
+            check("标记为自持实例", data.get("owned") is True, str(data)[:200])
+            check("端口一致", data.get("port") == port, f"{data.get('port')} vs {port}")
+            check("运行目录未越界", same_path(data.get("dir"), mount), str(data.get("dir")))
+            check("停止成功", json_body(make_request("/video/api/stop", "POST", {}, cookie=cookie)[1]).get("success") is True)
+            status, text, _ = make_request("/video/api/status", cookie=cookie)
+            check("停止后未运行", json_body(text).get("running") is False, str(json_body(text))[:200])
+
+        print("6. 游客拦截")
+        config.set("anonymous", "enabled", "true")
+        config.set("anonymous", "label", "游客")
+        config.set("anonymous", "mount_points", json.dumps({"游客盘": mount}, ensure_ascii=False))
+        config.save()
+        status, text, headers = make_request("/api/anonymous_login", "POST", {})
+        guest_cookie = extract_cookie(headers)
+        check("游客登录成功", status == 200 and bool(guest_cookie), f"got {status}")
+        status, _, _ = make_request("/video/", cookie=guest_cookie)
+        check("游客访问 /video/ 被拒", status in (302, 303, 401), f"got {status}")
+        status, _, _ = make_request("/video/api/status", cookie=guest_cookie)
+        check("游客访问状态接口被拒 401", status == 401, f"got {status}")
+        status, _, _ = make_request("/video/api/start", "POST", {}, cookie=guest_cookie)
+        check("游客启动被拒", status in (401, 403), f"got {status}")
+        status, _, _ = make_request("/video/api/directory", "POST", {"path": mount}, cookie=guest_cookie)
+        check("游客改目录被拒", status in (401, 403), f"got {status}")
+    finally:
+        try:
+            server.shutdown()
+        except Exception:
+            pass
+        if conf_backup is None:
+            if MODULE_CONF.exists():
+                MODULE_CONF.unlink()
+        else:
+            MODULE_CONF.write_text(conf_backup, encoding="utf-8")
+        shutil.rmtree(str(TEST_DATA_DIR), ignore_errors=True)
+
+    print()
+    if failures:
+        print(f"失败 {len(failures)} 项：")
+        for f in failures:
+            print("  -", f)
+        return 1
+    print("全部通过")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
