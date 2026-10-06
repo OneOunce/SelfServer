@@ -72,7 +72,11 @@ function inspectMedia(file) {
 }
 
 async function finishVideoJob(job) {
-  if (job.dir && job.file && fs.existsSync(job.file)) {
+  // 只在「没有搬运通道」时要求最终文件已经落在目标目录里。
+  // 宿主模式下产物故意先落在 bin\.tmp\staging，搬运由 relayToHost 交给宿主完成，
+  // 宿主要求源必须在 staging 内、目标必须在挂载点内；此处再按 job.dir 判一次，
+  // 等于把设计好的两段式流程判成越界——B 站 / YouTube 任务会必然失败。
+  if (!RELAY_URL && job.dir && job.file && fs.existsSync(job.file)) {
     const relative = path.relative(fs.realpathSync(job.dir), fs.realpathSync(job.file));
     if (path.isAbsolute(relative) || relative === '..' || relative.startsWith('..' + path.sep)) throw new Error('最终文件不在指定保存目录内');
   }
@@ -294,6 +298,26 @@ const XHS_COOKIE_BROWSERS = findXiaohongshuCookieBrowsers();
 // 工具只把路径交给 yt-dlp，不读取、不解析、不上传文件内容。
 const COOKIES_FILE = path.join(__dirname, 'cookies.txt');
 const cookieFileCache = { mtime: 0, ok: false };
+
+// 为本次运行准备一份 cookie 副本。
+// yt-dlp 退出时会把 cookie jar 写回 --cookies 指定的文件（cookies.py save）。用户放进来的
+// cookies.txt 若被编辑器占用、被杀毒软件临时锁定，或同时有第二个实例在写，保存就会抛
+// PermissionError；这个异常未被 yt-dlp 捕获，整个进程以退出码 1 结束——哪怕视频早就下载、
+// 合并、落盘完毕，界面却只显示「退出码 1」，成品被留在临时目录里搬不回去。
+// 改用每任务独立的副本：原文件只读不动，写回落在副本上，用完即删。
+function prepareCookieRun(jobId) {
+  if (!hasCookieFile()) return '';
+  const copy = path.join(__dirname, 'bin', '.tmp', `cookies-run-${jobId}.txt`);
+  try {
+    fs.mkdirSync(path.dirname(copy), { recursive: true });
+    fs.copyFileSync(COOKIES_FILE, copy);
+    return copy;
+  } catch (error) {
+    // 复制失败就退回原文件：宁可可能撞上写入失败，也不能让登录态功能整个失效
+    console.log(`[cookie] 副本创建失败（${error.message}），改用原文件`);
+    return COOKIES_FILE;
+  }
+}
 
 function hasCookieFile() {
   let stat;
@@ -784,12 +808,24 @@ function markStaged(job, productFile, cause) {
   const hint = /令牌/.test(reason) ? '，搬运令牌在宿主重启后已失效，请停止后重新启动视频下载服务'
     : /未登录/.test(reason) ? '，搬运通道未放行，请先重启 SelfServer，再停止并启动视频下载服务'
       : '';
-  job.note = `视频已完整下载并校验通过，但没能搬进目标目录（${reason}${hint}）。可直接取用：${productFile}`;
+  job.note = `视频已完整下载并通过音画校验（${reason}${hint}）。未能自动放进目标目录，可直接取用：${productFile}`;
 }
 
 // 在临时目录里找这次视频已经合并好的成品。只认文件名里带同一个视频编号的文件，
 // 找不到编号就宁可不给结论——把别的视频当成这次的成果，正是之前误报「下载失败」的根源。
 function findStagedProduct(job) {
+  // ① 任务自己知道的最终文件。yt-dlp 会在 [download] Destination 与 after_move 两个时机
+  //    把它写进 job.file，B 站 / YouTube / 通用直链都走这条路，文件名是「标题 [id].mp4」，
+  //    不带 -merged，所以必须在这里认。
+  for (const file of [job.file].filter(Boolean)) {
+    if (/-merged\.mp4$/i.test(file)) continue;   // 抖音的合并产物交给下面按编号匹配
+    try {
+      if (fs.statSync(file).size < 1024) continue;
+      const streams = inspectMedia(file);
+      if (streams.video && streams.audio) return file;
+    } catch { /* 文件已被挪走或读不到，换下一个 */ }
+  }
+  // ② 抖音：文件名里带同一个视频编号的 -merged.mp4
   let id = '';
   try { id = extractDouyinVideoId(job.url) || ''; } catch { id = ''; }
   if (!id) return '';
@@ -1274,8 +1310,10 @@ function runYtdlpJob(job, options = {}) {
   if (FFMPEG) { args.push('-f', 'bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b', '--merge-output-format', 'mp4', '--ffmpeg-location', FFMPEG); }
   else { args.push('-f', 'b'); }
   if (!isBili && ACTIVE_PROXY) args.push('--proxy', ACTIVE_PROXY);
-  // 用户提供的 cookies.txt 对所有站点生效：yt-dlp 只会发送域名匹配的 Cookie
-  if (hasCookieFile()) args.push('--cookies', COOKIES_FILE);
+  // 用户提供的 cookies.txt 对所有站点生效：yt-dlp 只会发送域名匹配的 Cookie。
+  // 传每任务独立的副本，避免 yt-dlp 退出时写回用户原文件失败（PermissionError → 退出码 1）
+  const cookieRun = prepareCookieRun(job.id);
+  if (cookieRun) args.push('--cookies', cookieRun);
   if (options.fromBrowser) {
     args.push('--referer', options.referer, '--user-agent', options.userAgent);
     const videoId = crypto.createHash('sha256').update(url).digest('hex').slice(0, 10);
@@ -1334,6 +1372,7 @@ function runYtdlpJob(job, options = {}) {
     child.stderr.on('data', (d) => { const s = d.toString('utf8'); errTail = (errTail + s).slice(-2400); eat(d); });
     child.on('error', (e) => { job.status = 'error'; job.err = 'yt-dlp 启动失败: ' + e.message; });
     child.on('close', async (code) => {
+      if (cookieRun) { try { fs.unlinkSync(cookieRun); } catch {} }   // 副本用完即删，不留残余
       if (job.status === 'error') return;
       if (buf) onLine(buf);
       // A failed transfer may leave playable but incomplete tracks. Never turn a nonzero exit into success.
@@ -1349,7 +1388,24 @@ function runYtdlpJob(job, options = {}) {
             job.file = finalPath;
           }
         }
-        catch (error) { job.status = 'error'; job.phase = '失败'; job.err = error.message; }
+        catch (error) {
+          // 校验与搬运都在成品落盘之后才做，失败不等于没下到东西。
+          const staged = findStagedProduct(job);
+          if (staged) { markStaged(job, staged, error); return; }
+          job.status = 'error'; job.phase = '失败'; job.err = error.message;
+        }
+        return;
+      }
+      // 非零退出时把 yt-dlp 的原始输出落进日志。界面上只有「退出码 1」，
+      // 不记的话事后无从判断是节点抖动、格式不支持还是解析器报错。
+      if (code !== 0) {
+        console.log(`[ytdlp] 退出码 ${code}｜${siteName}｜${url}\n${errTail.slice(-1500)}`);
+      }
+      // 非零退出同样可能是「文件已经完整落盘，之后才报错」：B 站合并完才退出 1、
+      // 搬运被拒、post-process 收尾失败都会这样。先看产物再决定要不要报失败。
+      const stagedOnFailure = findStagedProduct(job);
+      if (stagedOnFailure) {
+        markStaged(job, stagedOnFailure, new Error(`下载器退出码 ${code}`));
         return;
       }
       const known = errTail.match(/ERROR:\s*([^\n]+)/);
@@ -1486,12 +1542,15 @@ button:disabled{opacity:.45;cursor:default;transform:none}
 @media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#050507;--surface:rgba(28,28,30,.72);--surface-solid:#1c1c1e;--field:#242426;--line:rgba(255,255,255,.09);--line-strong:rgba(255,255,255,.17);--tx:#f5f5f7;--tx2:#a1a1a6;--tx3:#6e6e73;--blue:#0a84ff;--blue-hover:#2490ff;--red:#ff453a;--green:#30d158;--shadow:0 28px 80px rgba(0,0,0,.42)}body{background:radial-gradient(circle at 50% -18%,rgba(10,132,255,.18),transparent 40%),var(--bg)}.platforms span,.badge,.foot{background:rgba(28,28,30,.42)}}
 @media(max-width:620px){body{padding:38px 14px 28px}.hero{margin-bottom:25px}.appicon{width:44px;height:44px;border-radius:13px;margin-bottom:15px}h1{font-size:29px}.card{padding:17px;border-radius:19px}.row{flex-direction:column}.row .primary{width:100%}.dirrow{align-items:flex-end}.actions{flex-shrink:0}.dirrow button{padding:9px 11px}.foot{font-size:10px}}
 </style></head><body><div class="wrap">
+<!-- 标题区（图标 / 标题 / 副标题 / 平台标签）已按要求停用。
+     恢复显示：把下面这段 HTML 注释去掉即可，配套样式仍保留在 <style> 里。
 <header class="hero">
   <div class="appicon" aria-hidden="true">↓</div>
   <h1>小伊工具箱 · 视频下载器</h1>
   <div class="sub">把不好用的地方改一改，再分享给你。</div>
   <div class="platforms"><span>抖音</span><span>小红书</span><span>B 站</span><span>YouTube</span><span>更多网站与视频直链</span></div>
 </header>
+-->
 <main class="card">
   <label class="label" for="url">把视频链接贴在这里</label>
   <div class="row">
@@ -1502,7 +1561,11 @@ button:disabled{opacity:.45;cursor:default;transform:none}
   <p style="color:var(--tx3);font-size:11px;line-height:1.6;margin-top:12px">文件只保存在你的电脑里，不会上传到我的服务器。不同网站能下载的内容和清晰度可能不同。</p>
   <div class="dirrow">
     <div class="location"><span class="eyebrow">文件保存到</span><span class="path" id="dir">…</span></div>
+    <!-- 「更改」与「打开文件夹」已停用：点目录选择器要另起系统对话框、点打开文件夹要拉起
+         explorer.exe，本机这两条路都弹不出来（模块自带的 node 拉不动资源管理器）。
+         恢复显示：去掉这段注释，并把下面 <script> 里 #pick / #openDir 两行事件一起取消注释。
     <div class="actions"><button id="pick">更改</button><button id="openDir">打开文件夹</button></div>
+    -->
   </div>
 </main>
 <div class="jobs-head"><span>下载记录</span><button id="clearHistory" type="button">清空记录（不会删视频）</button></div>
@@ -1529,8 +1592,12 @@ async function refreshDir(){try{const c=await api('/api/config');if(c&&c.dir)$('
 async function tick(){const l=await api('/api/jobs');render(l);if(document.visibilityState==='visible')refreshDir();if(l.some(j=>j.status==='running'||j.status==='queued'))setTimeout(tick,800);else setTimeout(tick,3000);}
 $('#go').onclick=async()=>{const input=$('#url'),btn=$('#go'),err=$('#formErr'),u=input.value.trim();if(!u)return;err.classList.remove('show');err.textContent='';btn.disabled=true;btn.textContent='正在添加…';try{await api('/api/download',{url:u});input.value='';tick();}catch(e){err.textContent=e.message||'下载任务创建失败';err.classList.add('show');}finally{btn.disabled=false;btn.textContent='开始下载';}};
 $('#url').addEventListener('keydown',e=>{if(e.key==='Enter')$('#go').click();});
+/* 「更改」「打开文件夹」按钮已停用，对应事件一并注释（元素不在 DOM 里，
+   保留这两行会因 $('#pick') 为 null 抛错，导致后面的 refreshConf()/tick() 都不执行）。
+   恢复显示：取消下面两行注释，并把上面 .actions 那段 HTML 注释去掉。
 $('#pick').onclick=async()=>{const r=await api('/api/pick-dir',{});if(r.dir)$('#dir').textContent=r.dir;};
 $('#openDir').onclick=()=>api('/api/reveal',{dir:1});
+*/
 refreshConf();tick();
 </script></div></body></html>`;
 
