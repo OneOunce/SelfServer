@@ -8,6 +8,8 @@ window.VideoModule = (function() {
 
     const POLL_READY_MS = 2000;
     const POLL_IDLE_MS = 5000;
+    const FRAME_RETRY_DELAY_MS = 6000;   // 内嵌页面载入失败后的自动重试间隔
+    const FRAME_MAX_RETRY = 3;           // 自动重试次数上限，超过后只提示不再刷
 
     const IDS = {
         dot: 'vd-dot',
@@ -15,7 +17,6 @@ window.VideoModule = (function() {
         runtime: 'vd-runtime',
         start: 'vd-start',
         stop: 'vd-stop',
-        refreshBtn: 'vd-refresh',
         openTab: 'vd-open-tab',
         dir: 'vd-dir',
         dirCurrent: 'vd-dir-current',
@@ -38,6 +39,9 @@ window.VideoModule = (function() {
     let frameWatchdog = null;
     let busy = false;
     let lastBoot = null;      // 下载服务的进程标识，重启后变化 → 内嵌页面需重新载入
+    let lastPort = null;      // 最近一次状态里的下载器端口，供载入失败后自动重试
+    let frameRetryTimer = null;
+    let frameRetryCount = 0;
 
     // app.js 里 API 是 const 顶层声明，只存在于全局词法环境，不会挂到 window 上
     //（window.API 恒为 undefined）。本模块是被 app.js 动态插入的经典脚本，与它共享
@@ -114,39 +118,77 @@ window.VideoModule = (function() {
         return '/video/embed/' + (query || '');
     }
 
-    /** iframe 连不上时多数浏览器不会触发 error 事件，用超时兜底给出可诊断的提示。 */
+    /** 更新载入遮罩里的提示文案（遮罩第二行是纯文字节点）。 */
+    function setFrameLoadingText(text) {
+        const line = el.frameLoading.lastElementChild;
+        if (line) line.textContent = text;
+    }
+
+    /** iframe 连不上时多数浏览器不会触发 error 事件，用超时兜底后再转入自动重试。 */
     function armFrameWatchdog(port) {
         clearTimeout(frameWatchdog);
         frameWatchdog = setTimeout(() => {
             if (el.frameLoading.classList.contains('is-hidden')) return;
-            el.frameLoading.lastElementChild.textContent = '一直连不上下载器服务（本机端口 '
-                + port + '），请确认服务已启动；若本机可正常打开，多半是防火墙未放行该端口';
+            scheduleFrameRetry('一直连不上下载器服务（本机端口 ' + port + '）');
         }, 12000);
     }
 
-    function showFrame(port) {
-        const src = serviceUrl(port);
-        if (el.frame.getAttribute('src') !== src) {
-            el.frameLoading.classList.remove('is-hidden');
-            el.frame.setAttribute('src', src);
-            armFrameWatchdog(port);
+    function resetFrameRetry() {
+        clearTimeout(frameRetryTimer);
+        frameRetryCount = 0;
+    }
+
+    /**
+     * 载入失败后的自动重试（页面里不再单独放「刷新」按钮）。
+     * 每次重试都换一个 query，否则 src 不变浏览器不会重新加载。
+     */
+    function scheduleFrameRetry(reason) {
+        clearTimeout(frameRetryTimer);
+        if (frameRetryCount >= FRAME_MAX_RETRY) {
+            setFrameLoadingText(reason + '。已自动重试 ' + FRAME_MAX_RETRY
+                + ' 次仍未成功，请确认下载器服务已启动（本机可直接打开时，多半是防火墙未放行该端口）；'
+                + '稍后切换到其它模块再回到本页即可重试');
+            return;
         }
+        frameRetryCount += 1;
+        setFrameLoadingText(reason + '，' + Math.round(FRAME_RETRY_DELAY_MS / 1000)
+            + ' 秒后自动重试（第 ' + frameRetryCount + ' 次）…');
+        frameRetryTimer = setTimeout(() => {
+            if (!lastPort) return;
+            loadFrame(serviceUrl(lastPort, '?boot=' + lastBoot + '&retry=' + frameRetryCount));
+        }, FRAME_RETRY_DELAY_MS);
+    }
+
+    /** 记录「期望的」内嵌地址：轮询期间地址未变就不要重设 src，避免页面反复重载。 */
+    let frameSrc = null;
+
+    function loadFrame(src, text) {
+        if (frameSrc === src) return;
+        frameSrc = src;
+        if (text) setFrameLoadingText(text);
+        el.frameLoading.classList.remove('is-hidden');
+        el.frame.setAttribute('src', src);
+        armFrameWatchdog(lastPort);
+    }
+
+    function showFrame(port) {
+        loadFrame(serviceUrl(port), '正在载入下载器界面…');
         el.frameWrap.hidden = false;
         el.guide.hidden = true;
     }
 
     /** 强制重新载入内嵌页面（服务重启后 token 会变，旧页面的请求会被拒）。 */
     function reloadFrame(port) {
-        el.frameLoading.classList.remove('is-hidden');
-        el.frameLoading.lastElementChild.textContent = '下载器已重启，正在重新载入…';
-        el.frame.setAttribute('src', serviceUrl(port, '?boot=' + lastBoot));
+        resetFrameRetry();
+        loadFrame(serviceUrl(port, '?boot=' + lastBoot), '下载器已重启，正在重新载入…');
         el.frameWrap.hidden = false;
         el.guide.hidden = true;
-        armFrameWatchdog(port);
     }
 
     function hideFrame() {
         clearTimeout(frameWatchdog);
+        resetFrameRetry();
+        frameSrc = null;
         el.frameWrap.hidden = true;
         el.guide.hidden = false;
     }
@@ -155,6 +197,7 @@ window.VideoModule = (function() {
         const running = !!data.running;
         const usable = !!data.available && !!data.platform_ok;
         const port = data.port;
+        lastPort = port || lastPort;
 
         el.start.disabled = running || busy || !usable;
         el.guideStart.disabled = el.start.disabled;
@@ -323,6 +366,7 @@ window.VideoModule = (function() {
     function deactivate() {
         clearTimeout(pollTimer);
         clearTimeout(frameWatchdog);
+        clearTimeout(frameRetryTimer);
     }
 
     /** 模块被切换到前台：首次绑定事件并拉取状态。 */
@@ -336,19 +380,20 @@ window.VideoModule = (function() {
             el.start.addEventListener('click', start);
             el.guideStart.addEventListener('click', start);
             el.stop.addEventListener('click', stop);
-            el.refreshBtn.addEventListener('click', () => { clearTimeout(pollTimer); refreshStatus(); });
             el.dir.addEventListener('change', changeDir);
             el.frame.addEventListener('load', () => {
                 clearTimeout(frameWatchdog);
+                resetFrameRetry();
                 el.frameLoading.classList.add('is-hidden');
             });
             el.frame.addEventListener('error', () => {
                 clearTimeout(frameWatchdog);
                 el.frameLoading.classList.remove('is-hidden');
-                el.frameLoading.lastElementChild.textContent = '下载器界面载入失败（'
-                    + (location.hostname || '127.0.0.1') + '），请点「刷新」重试';
+                scheduleFrameRetry('下载器界面载入失败（' + (location.hostname || '127.0.0.1') + '）');
             });
         }
+        // 重新进入本模块时给一次干净的重试机会（上次可能已用满重试次数）
+        resetFrameRetry();
         await refreshStatus();
     }
 
