@@ -1574,7 +1574,11 @@ button:disabled{opacity:.45;cursor:default;transform:none}
 <script nonce="${PAGE_NONCE}">
 const $=s=>document.querySelector(s);
 const API_TOKEN=${JSON.stringify(API_TOKEN)};
-async function api(p,body){const r=await fetch(p,body?{method:'POST',headers:{'Content-Type':'application/json','X-Video-Downloader-Token':API_TOKEN},body:JSON.stringify(body)}:undefined);const data=await r.json();if(!r.ok)throw new Error(data.err||('HTTP '+r.status));return data;}
+/* SelfServer 内嵌版：本页可能被宿主以 iframe 挂在子路径下（例如 https://宿主/video/embed/），
+   而下面的请求写的都是绝对根路径。这里从当前地址推导基址，独立运行（挂在根路径）时基址为空，
+   行为与上游一致。 */
+const API_BASE=(()=>{const p=new URL('.',location.href).pathname;return p.endsWith('/')?p.slice(0,-1):p;})();
+async function api(p,body){const r=await fetch(API_BASE+p,body?{method:'POST',headers:{'Content-Type':'application/json','X-Video-Downloader-Token':API_TOKEN},body:JSON.stringify(body)}:undefined);const data=await r.json();if(!r.ok)throw new Error(data.err||('HTTP '+r.status));return data;}
 async function refreshConf(){const c=await api('/api/config');$('#dir').textContent=c.dir;
   $('#foot').innerHTML='小伊做的小工具 · <a href="https://github.com/Lyee0011/leetools">开源于 GitHub</a><br>本地运行，文件不上传；请只下载你有权保存的内容。<details class="status"><summary>查看运行状态</summary>引擎 yt-dlp <span class="badge '+(c.ytdlp?'on">✓':'off">缺失')+'</span> 高清合并 <span class="badge '+(c.ffmpeg?'on">✓':'off">无ffmpeg')+'</span> YouTube 运行时 <span class="badge '+(c.jsRuntime?'on">✓':'off">缺失')+'</span> 代理 <span class="badge '+(c.proxy?'on">已连 '+esc(c.proxyPort||''):'off">未开')+'</span><br>抖音使用隔离游客通道；小红书公开通道优先，受限时自动只读浏览器登录状态且不保存 Cookie。</details>';}
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
@@ -1642,7 +1646,9 @@ function isAllowedOrigin(value, requestHost) {
   if (!value) return true;                       // 非浏览器调用（curl 等）不带 Origin
   let parsed;
   try { parsed = new URL(value); } catch { return false; }
-  if (parsed.protocol !== 'http:') return false;
+  // SelfServer 内嵌版：宿主启用 HTTPS 后，iframe 里发来的 Origin 是 https://…，
+  // 只认 http: 会把所有 POST 判 403。放宽协议后仍受下方来源名单与 Host 白名单约束。
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
   if (!ALLOWED_ORIGINS.length) {                 // 独立运行：沿用上游的本机限制
     return parsed.origin === value
       && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');

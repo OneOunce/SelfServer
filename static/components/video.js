@@ -104,15 +104,14 @@ window.VideoModule = (function() {
     }
 
     /**
-     * 下载器页面的地址。必须用 location.hostname，不能写死 127.0.0.1：
-     * 局域网其他终端访问主页时，127.0.0.1 指的是「那台设备自己」，
-     * iframe 必然连不上（表现为嵌入区域一直转圈或空白）。
-     * 下载器跟随 GUI 的「服务地址」监听（0.0.0.0），因此从哪个地址打开主页，
-     * 就用同一个地址去连下载器。
+     * 下载器页面的地址：统一走宿主的同源反向代理 /video/embed/…（宿主转发到本机下载器端口）。
+     *
+     * 这样 iframe 与主页同源：https 主页里不会被浏览器按「混合内容」拦掉，也复用主页那张
+     * 已信任的证书（不必给下载器单独配 TLS、不必再往设备里装一次证书）；局域网设备访问时
+     * 也不用额外直连下载器端口。url 里的 port 仅用于提示文案。
      */
     function serviceUrl(port, query) {
-        const host = location.hostname || '127.0.0.1';
-        return 'http://' + host + ':' + port + '/' + (query || '');
+        return '/video/embed/' + (query || '');
     }
 
     /** iframe 连不上时多数浏览器不会触发 error 事件，用超时兜底给出可诊断的提示。 */
@@ -120,40 +119,12 @@ window.VideoModule = (function() {
         clearTimeout(frameWatchdog);
         frameWatchdog = setTimeout(() => {
             if (el.frameLoading.classList.contains('is-hidden')) return;
-            el.frameLoading.lastElementChild.textContent = '一直连不上下载器服务（'
-                + (location.hostname || '127.0.0.1') + ':' + port
-                + '），请确认服务已启动；若本机可正常打开，多半是防火墙未放行该端口';
+            el.frameLoading.lastElementChild.textContent = '一直连不上下载器服务（本机端口 '
+                + port + '），请确认服务已启动；若本机可正常打开，多半是防火墙未放行该端口';
         }, 12000);
     }
 
-    /**
-     * https 主页 + 非本机地址：浏览器会阻止 https 页面嵌入明文 http 的下载器页面
-     * （混合内容），此时 iframe 必然白屏。本机访问不受影响，因为 http://127.0.0.1
-     * 属于浏览器认可的「可信来源」例外，允许被 https 页面嵌入。
-     */
-    function blockedByHttps() {
-        if (location.protocol !== 'https:') return false;
-        const host = location.hostname;
-        return host !== '127.0.0.1' && host !== 'localhost' && host !== '::1' && host !== '[::1]';
-    }
-
-    function showBlockedNotice(port) {
-        clearTimeout(frameWatchdog);
-        el.frame.removeAttribute('src');
-        el.frameWrap.hidden = false;
-        el.guide.hidden = true;
-        el.frameLoading.classList.remove('is-hidden');
-        el.frameLoading.lastElementChild.textContent =
-            '当前是 HTTPS 页面，浏览器禁止嵌入明文下载器界面（混合内容限制）。'
-            + '请点上方「新标签页打开」直接访问 http://'
-            + (location.hostname || '127.0.0.1') + ':' + port + '/';
-    }
-
     function showFrame(port) {
-        if (blockedByHttps()) {
-            showBlockedNotice(port);
-            return;
-        }
         const src = serviceUrl(port);
         if (el.frame.getAttribute('src') !== src) {
             el.frameLoading.classList.remove('is-hidden');
@@ -166,10 +137,6 @@ window.VideoModule = (function() {
 
     /** 强制重新载入内嵌页面（服务重启后 token 会变，旧页面的请求会被拒）。 */
     function reloadFrame(port) {
-        if (blockedByHttps()) {
-            showBlockedNotice(port);
-            return;
-        }
         el.frameLoading.classList.remove('is-hidden');
         el.frameLoading.lastElementChild.textContent = '下载器已重启，正在重新载入…';
         el.frame.setAttribute('src', serviceUrl(port, '?boot=' + lastBoot));

@@ -151,6 +151,22 @@ Chromium 系的 App-Bound 加密让 yt-dlp 读不到本机 Cookie（见改动五
 
 ⚠️ 该文件等同账号密码：任何拿到它的人都能以你的身份访问账号，请勿同步到网盘或转发。
 
+## 改动九：兼容宿主 HTTPS 下的同源内嵌
+
+宿主 SelfServer 启用 HTTPS 后，iframe 里加载本工具的明文 `http://<host>:<port>/` 会被浏览器按
+「混合内容」拦掉（内嵌区域空白，控制台报 mixed content）。改为由宿主在它自己的 https 端口上提供
+`/video/embed/...` 反向代理（转发到本工具的 127.0.0.1 端口），iframe 因此与宿主同源；宿主也
+不必给本工具单独配 TLS、设备也不必再为这个端口装一次证书。
+
+本工具侧配合两点：
+
+- 内联页面的请求基址改为从当前地址推导：`const API_BASE = new URL('.', location.href).pathname`
+  （去掉结尾斜杠），`api()` 统一请求 `API_BASE + p`。挂在 `/video/embed/` 下时请求变成
+  `/video/embed/api/...`；独立打开（根路径）时基址为空字符串，行为与上游完全一致
+- `isAllowedOrigin()` 的协议判断放宽为允许 `https:`（原先只认 `http:`，宿主 https 页面发来的
+  `Origin` 会被判 403，表现为所有 POST 失败）。放宽后仍受「宿主注入的来源名单」与
+  「Host 白名单」双重约束，防护强度不变
+
 ## 未改动的部分（上游安全不变量全部保留）
 
 - 环回绑定 `server.listen(port, '127.0.0.1')`

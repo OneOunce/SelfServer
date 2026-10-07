@@ -3,6 +3,7 @@ import cgi
 import datetime
 import hashlib
 import html
+import http.client
 import json
 import mimetypes
 import os
@@ -12,6 +13,7 @@ import shutil
 import socket
 import ssl
 import threading
+import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -524,6 +526,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.api_get_user(path[len("/api/users/"):])
             elif path.startswith("/everything/"):
                 self.handle_everything(path, parsed.query)
+            elif path.startswith("/video/embed"):
+                self.handle_video_embed(path, parsed.query)
             elif path.startswith("/video/api/"):
                 self.handle_video_api(path, parsed.query)
             elif path == "/video" or path == "/video/":
@@ -599,6 +603,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.api_backup_user_data()
             elif path == "/everything/api/upload":
                 self.api_everything_upload()
+            elif path.startswith("/video/embed"):
+                self.handle_video_embed(path, parsed.query)
             elif path == "/video/api/start":
                 self.api_video_start()
             elif path == "/video/api/stop":
@@ -2557,6 +2563,75 @@ class Handler(BaseHTTPRequestHandler):
         if not user or user.get("is_guest"):
             return None
         return user
+
+    # --- 内嵌视频下载器的反向代理 ---
+    # 下载器是独立的明文 http 服务，https 主页里直接 iframe 会被浏览器按混合内容拦掉
+    # （内嵌区域空白/报错）。这里把 /video/embed/... 转发到 127.0.0.1:<下载器端口>/...，
+    # 让 iframe 与主页同源：既避开混合内容限制，也复用主页那张证书，不必给下载器单独配 TLS。
+    VIDEO_EMBED_PREFIX = "/video/embed"
+
+    def _video_embed_port(self) -> Optional[int]:
+        """取当前下载器端口。宿主启动的实例直接用缓存，外部实例才探测（结果缓存 5 秒）。"""
+        video = getattr(self.app, "video", None)
+        if video is None:
+            return None
+        port = getattr(video, "_owned_port", None)
+        if port:
+            return int(port)
+        cached = getattr(self.app, "_video_embed_port_cache", None)
+        now = time.time()
+        if cached and now - cached[0] < 5:
+            return cached[1]
+        found = video.find_running_port()
+        port = int(found[0]) if found else None
+        self.app._video_embed_port_cache = (now, port)
+        return port
+
+    def handle_video_embed(self, path: str, query: str):
+        """把 /video/embed/... 同源转发给本机的视频下载器进程。"""
+        port = self._video_embed_port()
+        if not port:
+            self._send_error(503, "视频下载服务未运行，请先在主页「下载视频」里启动它")
+            return
+        target = path[len(self.VIDEO_EMBED_PREFIX):] or "/"
+        if not target.startswith("/"):
+            target = "/" + target
+        if query:
+            target += "?" + query
+
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        body = self.rfile.read(length) if length > 0 else None
+        headers = {}
+        for name in ("Content-Type", "Accept", "X-Video-Downloader-Token"):
+            value = self.headers.get(name)
+            if value:
+                headers[name] = value
+        if body is not None:
+            headers["Content-Length"] = str(len(body))
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        try:
+            conn.request(self.command, target, body=body, headers=headers)
+            response = conn.getresponse()
+            status = response.status
+            response_headers = response.getheaders()
+            data = response.read()
+        except Exception as e:
+            self._send_error(502, f"无法连接视频下载服务：{e}")
+            return
+        finally:
+            conn.close()
+
+        self.send_response(status)
+        for name, value in response_headers:
+            # 长度与连接由本层重算，避免与 keep-alive / 分块编码冲突
+            if name.lower() in ("content-length", "transfer-encoding", "connection"):
+                continue
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
 
     def handle_video_api(self, path: str, query: str):
         """视频下载模块的接口。界面本身是主页里的组件，这里只提供数据。"""
