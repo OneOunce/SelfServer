@@ -301,6 +301,46 @@ class Handler(BaseHTTPRequestHandler):
         # Quiet logs; can be redirected later
         pass
 
+    # 启用 HTTPS 后，同一个端口既收 TLS 也收明文：明文连接（浏览器地址栏直接输入
+    # "192.168.1.5:7777" 走的就是 http）不提供任何内容，只回 301 跳到同地址的 https，
+    # 也就是其他网站那种「自动升级到 https」的效果。
+    def handle_one_request(self):
+        if getattr(self.connection, "_selfserver_plain_request", False):
+            # 手动走一遍标准流程（parse_request 依赖 raw_requestline，必须先自己读）
+            try:
+                self.raw_requestline = self.rfile.readline(65537)
+                if len(self.raw_requestline) > 65536:
+                    self.requestline = ""
+                    self.request_version = ""
+                    self.command = ""
+                    self.send_error(414)
+                    return
+                if not self.raw_requestline:
+                    self.close_connection = True
+                    return
+                if self.parse_request():
+                    self._redirect_plain_to_https()
+            except Exception:
+                pass
+            self.close_connection = True
+            return
+        super().handle_one_request()
+
+    def _redirect_plain_to_https(self):
+        host = (self.headers.get("Host") or "").strip()
+        if not host:
+            addr = self.server.server_address
+            host = f"{addr[0]}:{addr[1]}"
+        location = f"https://{host}{self.path or '/'}"
+        body = b"Redirecting to HTTPS"
+        self.send_response(301)
+        self.send_header("Location", location)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
     def _send_json(self, status: int, data: dict, extra_headers: Optional[List] = None):
         body = json_dumps(data).encode("utf-8")
         headers = [("Content-Type", "application/json; charset=utf-8"), ("Content-Length", str(len(body)))]
@@ -2899,15 +2939,61 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(200 if ok else 400, {"success": ok, "cleanup": cleanup_info})
 
 
-class _BoundServer(ThreadingHTTPServer):
-    """监听用的 server 基类：在 Windows 上禁止重复绑定同一端口。
+class _PlainRequest:
+    """明文连接的代理对象。
 
-    Windows 的 SO_REUSEADDR 语义是「允许其它进程抢占同一端口地址」，于是两个实例
-    会静默地同时监听：连接被先绑定的那个接走——旧实例若是 HTTP、新实例已启用 HTTPS，
-    用户只会看到 ERR_SSL_PROTOCOL_ERROR，极难排查。Linux 上 SO_REUSEADDR 只影响
-    TIME_WAIT 期间的快速重绑，保留默认行为即可（关闭它会让重启服务容易撞 TIME_WAIT）。
+    socket 对象本身不允许挂属性（Python 3.14 起没有 __dict__），用它携带
+    「这个连接走的是明文 HTTP」的标记；其余访问一律转发给真实 socket，
+    socketserver 与 Handler 可以照常 makefile/recv/sendall/close。
     """
+
+    __slots__ = ("_sock", "_selfserver_plain_request")
+
+    def __init__(self, sock):
+        self._sock = sock
+        self._selfserver_plain_request = True
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+    def __repr__(self):
+        return f"<_PlainRequest {self._sock!r}>"
+
+
+class _BoundServer(ThreadingHTTPServer):
+    """监听用的 server 基类。
+
+    - 在 Windows 上禁止重复绑定同一端口：Windows 的 SO_REUSEADDR 语义是「允许其它
+      进程抢占同一端口地址」，两个实例会静默地同时监听，连接被先绑定的那个接走——
+      旧实例若是 HTTP、新实例已启用 HTTPS，用户只会看到 ERR_SSL_PROTOCOL_ERROR，
+      极难排查。Linux 上 SO_REUSEADDR 只影响 TIME_WAIT 期间的快速重绑，保留默认即可。
+    - 启用 HTTPS 时按连接判断协议：TLS 握手（首字节 0x16）走 TLS，其余当明文 HTTP，
+      由 Handler 回 301 跳到 https，从而支持「同端口自动升级到 https」。
+    """
+
     allow_reuse_address = os.name != "nt"
+    tls_context: Optional[ssl.SSLContext] = None
+    tls_probe_timeout = 5.0
+
+    def get_request(self):
+        sock, addr = super().get_request()
+        if self.tls_context is None:
+            return sock, addr
+        # 一次 peek 分辨协议：TLS 记录首字节固定是 0x16（handshake），
+        # 明文 HTTP 的首字节是方法名（G/P/H…）。peek 不消费数据。
+        try:
+            sock.settimeout(self.tls_probe_timeout)
+            first = sock.recv(1, socket.MSG_PEEK)
+        except (OSError, ValueError):
+            first = b""
+        finally:
+            try:
+                sock.settimeout(None)
+            except OSError:
+                pass
+        if first[:1] == b"\x16":
+            return self.tls_context.wrap_socket(sock, server_side=True), addr
+        return _PlainRequest(sock), addr
 
 
 def create_server(config: Config) -> ThreadingHTTPServer:
@@ -2959,9 +3045,12 @@ def _log(message: str):
 
 
 def _enable_https(server: ThreadingHTTPServer, config: Config):
-    """按配置给已绑定的监听 socket 包一层 TLS。
+    """按配置启用 TLS。
 
-    证书缺失或加载失败时只打印警告并继续用 HTTP，避免配置写错后服务完全起不来。
+    这里**不**整体包装监听 socket：改由 _BoundServer.get_request() 逐连接判断协议，
+    TLS 请求加密处理、明文 HTTP 请求交给 Handler 回 301 跳转到同地址的 https
+    （也就是浏览器里那种「自动升级到 https」的效果）。证书缺失或加载失败时只打印
+    警告并继续用 HTTP，避免配置写错后服务完全起不来。
     """
     if not config.get_https_enabled():
         return
@@ -2969,7 +3058,8 @@ def _enable_https(server: ThreadingHTTPServer, config: Config):
     try:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(str(cert_path), str(key_path))
-        server.socket = context.wrap_socket(server.socket, server_side=True)
-        _log(f"[https] 已启用 TLS：cert={cert_path} key={key_path}")
     except Exception as e:
         _log(f"[https] 启用失败，已回退到 HTTP：{e}")
+        return
+    server.tls_context = context
+    _log(f"[https] 已启用 TLS（同地址的 http 请求会 301 跳转）：cert={cert_path} key={key_path}")
