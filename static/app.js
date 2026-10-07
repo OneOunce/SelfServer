@@ -322,7 +322,7 @@ const app = {
             return;
         }
         if (!text) {
-            alert('本机剪贴板是空的');
+            this.showToast('✕ 本机剪贴板是空的', 3200);
             return;
         }
         await this.pushClipboardToServer(text);
@@ -331,10 +331,11 @@ const app = {
     async pushClipboardToServer(text) {
         const data = await API.post('/api/clipboard', { text });
         if (data.success) {
-            alert(`已把 ${data.chars} 个字符写入服务器剪贴板，服务器端可直接粘贴`);
+            // 成功提示走轻提示，不需要用户再点一次「确定」
+            this.showToast(`已把 ${data.chars} 个字符写入服务器剪贴板，服务器端可直接粘贴`, 2400);
             return true;
         }
-        alert(data.error || data.message || '同步失败');
+        this.showToast('✕ ' + (data.error || data.message || '同步失败'), 3200);
         return false;
     },
 
@@ -620,7 +621,7 @@ const app = {
             document.getElementById('btn-close-clip').onclick = closeClip;
             document.getElementById('btn-send-clip').onclick = async () => {
                 const text = document.getElementById('clip-text').value;
-                if (!text) { alert('请先在文本框里粘贴内容'); return; }
+                if (!text) { this.showToast('✕ 请先在文本框里粘贴内容', 3200); return; }
                 if (await this.pushClipboardToServer(text)) closeClip();
             };
             this.setupModalDismiss(clipModal, closeClip);
