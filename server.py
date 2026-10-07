@@ -7,6 +7,7 @@ import json
 import mimetypes
 import os
 import re
+import secrets
 import shutil
 import socket
 import threading
@@ -44,7 +45,9 @@ from everything_handler import (
 )
 from utils import json_dumps, now_ms, sanitize_uid
 from video_module import VideoDownloaderManager
+import clipboard
 import favicon
+import video_stream
 
 
 
@@ -284,6 +287,10 @@ class AppContext:
         self.favicon_dir.mkdir(parents=True, exist_ok=True)
         self.started_at = datetime.datetime.now()
         self.video = VideoDownloaderManager(self)
+        # 抖音模式播放卡顿 mp4 时，按需在这里生成 faststart 缓存副本（原文件不动）
+        video_stream.configure_cache_dir(
+            str(config.data_dir / video_stream.STREAM_CACHE_DIRNAME)
+        )
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -311,6 +318,40 @@ class Handler(BaseHTTPRequestHandler):
         if hasattr(self, "_headers_buffer"):
             self._headers_buffer.clear()
         self._send_json(status, {"success": False, "error": message})
+
+    # BaseHTTPRequestHandler assembles the status line as
+    # "<protocol> <code> <message>" and encodes it with latin-1, so any Chinese
+    # message raises UnicodeEncodeError and kills the connection without a
+    # response. Callers all over this project pass Chinese text (e.g.
+    # send_error(403, "禁止访问")), which surfaces in the browser as a mystery
+    # "failed to load". Keep the status line latin-1 safe and move the original
+    # text into the body, which is written as UTF-8.
+    _HTTP_REASONS = {
+        400: "Bad Request",
+        401: "Unauthorized",
+        403: "Forbidden",
+        404: "Not Found",
+        405: "Method Not Allowed",
+        409: "Conflict",
+        413: "Payload Too Large",
+        416: "Range Not Satisfiable",
+        500: "Internal Server Error",
+    }
+
+    @staticmethod
+    def _is_latin1_safe(text: str) -> bool:
+        try:
+            text.encode("latin-1")
+            return True
+        except UnicodeEncodeError:
+            return False
+
+    def send_error(self, code, message=None, explain=None):
+        if message is not None and not self._is_latin1_safe(message):
+            if explain is None:
+                explain = message
+            message = self._HTTP_REASONS.get(code, "Error")
+        super().send_error(code, message, explain)
 
     def _read_json(self) -> dict:
         length = int(self.headers.get("Content-Length", 0))
@@ -509,6 +550,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.api_upload_image()
             elif path == "/api/upload/file":
                 self.api_upload_file()
+            elif path == "/api/clipboard":
+                self.api_set_clipboard()
             elif path == "/api/clear_cache":
                 self.api_clear_cache()
             elif path == "/api/backup":
@@ -521,6 +564,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.api_video_stop()
             elif path == "/video/api/directory":
                 self.api_video_directory()
+            elif path == "/video/api/relay":
+                self.api_video_relay()
             elif path.startswith("/admin/api/users/"):
                 rest = path[len("/admin/api/users/"):]
                 if "/" in rest:
@@ -1958,6 +2003,32 @@ class Handler(BaseHTTPRequestHandler):
             self._extra_headers() or None,
         )
 
+    def api_set_clipboard(self):
+        """把浏览器（用户当前设备）读到的剪贴板文本写进服务端机器的剪贴板。"""
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return
+        data = self._read_json()
+        text = data.get("text")
+        if not isinstance(text, str) or not text:
+            self._send_error(400, "剪贴板内容为空")
+            return
+        size = len(text.encode("utf-8"))
+        if size > clipboard.MAX_TEXT_BYTES:
+            self._send_error(413, f"内容过大（{size} 字节），上限 {clipboard.MAX_TEXT_BYTES} 字节")
+            return
+        ok, message = clipboard.set_clipboard_text(text)
+        if not ok:
+            self._send_error(500, message)
+            return
+        self._send_json(200, {
+            "success": True,
+            "chars": len(text),
+            "bytes": size,
+            "message": "已写入服务器剪贴板",
+        }, self._extra_headers() or None)
+
     def api_clear_cache(self):
         user = self._require_user()
         if not user:
@@ -2043,43 +2114,90 @@ class Handler(BaseHTTPRequestHandler):
             content_type = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
         stat = file_path.stat()
         total_size = stat.st_size
+        etag = self._file_etag(stat)
+        last_modified = self.date_time_string(stat.st_mtime)
         range_header = self.headers.get("Range", "")
+
+        # 只有内联播放的视频/音频才走「长连接 + 可缓存」这套策略。
+        is_streamable = content_type.startswith(("video/", "audio/")) and not as_attachment
+        if is_streamable:
+            # 原先这里是 no-store：浏览器既不落盘也不复用，<video> 每换一个视频
+            # （或回看刚看过的）都必须从头重新拉字节，表现就是长时间「加载中」。
+            cache_control = "private, max-age=3600"
+        else:
+            cache_control = "no-store, no-cache, must-revalidate"
+
+        # 条件请求：整段请求命中缓存直接 304，省掉视频头部字节的重传。
+        if is_streamable and not range_header:
+            if_none_match = self.headers.get("If-None-Match", "")
+            if if_none_match:
+                tags = [t.strip() for t in if_none_match.split(",")]
+                if etag in tags or "*" in tags:
+                    self.send_response(304)
+                    self.send_header("ETag", etag)
+                    self.send_header("Last-Modified", last_modified)
+                    self.send_header("Cache-Control", cache_control)
+                    self.end_headers()
+                    return
+
         start = 0
         end = total_size - 1 if total_size > 0 else 0
         status = 200
 
         if range_header.startswith("bytes=") and total_size > 0:
-            try:
-                range_spec = range_header[len("bytes="):].split(",")[0].strip()
-                if "-" in range_spec:
-                    start_str, end_str = range_spec.split("-", 1)
-                    if start_str == "":
-                        # suffix range: last N bytes
-                        suffix = int(end_str) if end_str else 0
-                        start = max(0, total_size - suffix)
-                        end = total_size - 1
-                    else:
-                        start = int(start_str)
-                        end = int(end_str) if end_str else total_size - 1
-                    if start < 0 or start >= total_size or start > end:
-                        self.send_error(416, "Range Not Satisfiable")
-                        return
-                    end = min(end, total_size - 1)
-                    status = 206
-            except Exception:
-                # Ignore malformed range header and fall back to full content.
-                pass
+            # If-Range 不匹配说明文件已变动，此时必须忽略 Range 返回完整内容，
+            # 否则浏览器会把新旧片段拼成损坏的媒体流（表现为解码失败/卡住）。
+            if_range = self.headers.get("If-Range", "").strip()
+            stale = bool(if_range) and if_range not in (etag, last_modified)
+            if not stale:
+                try:
+                    range_spec = range_header[len("bytes="):].split(",")[0].strip()
+                    if "-" in range_spec:
+                        start_str, end_str = range_spec.split("-", 1)
+                        if start_str == "":
+                            # suffix range: last N bytes
+                            suffix = int(end_str) if end_str else 0
+                            start = max(0, total_size - suffix)
+                            end = total_size - 1
+                        else:
+                            start = int(start_str)
+                            end = int(end_str) if end_str else total_size - 1
+                        if start < 0 or start >= total_size or start > end:
+                            self.send_error(416, "Range Not Satisfiable")
+                            return
+                        end = min(end, total_size - 1)
+                        status = 206
+                except Exception:
+                    # Ignore malformed range header and fall back to full content.
+                    pass
 
         try:
+            if is_streamable:
+                # 升级到 HTTP/1.1 并保持连接：<video> 会对同一文件并发发起多个
+                # Range 分片请求，HTTP/1.0 下每个分片都得重建 TCP 连接，而浏览器
+                # 对同一域的并发连接数有限，分片排队就表现成迟迟不出画面。
+                self.protocol_version = "HTTP/1.1"
+                self.close_connection = False
+                # 长连接必须有空闲超时，否则浏览器闲置的连接会一直占住
+                # ThreadingHTTPServer 的工作线程。超时后 BaseHTTPRequestHandler
+                # 会自行结束该连接。
+                try:
+                    self.connection.settimeout(120)
+                except OSError:
+                    pass
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(end - start + 1))
             self.send_header("Accept-Ranges", "bytes")
+            self.send_header("ETag", etag)
+            self.send_header("Last-Modified", last_modified)
             if status == 206:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{total_size}")
             if as_attachment:
                 self.send_header("Content-Disposition", _content_disposition_header(filename or file_path.name))
-            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.send_header("Cache-Control", cache_control)
+            if is_streamable:
+                self.send_header("Connection", "keep-alive")
             self.end_headers()
         except Exception as e:
             # If header writing fails (e.g. encoding issue) do not leave a half-
@@ -2087,18 +2205,21 @@ class Handler(BaseHTTPRequestHandler):
             self._send_error(500, f"准备响应失败: {e}")
             return
         try:
+            # 大块读取减少 write() 次数，降低长时间播放时的系统调用开销。
+            chunk_size = 1048576 if is_streamable else 65536
             with open(file_path, "rb") as f:
                 if start:
                     f.seek(start)
                 remaining = end - start + 1
                 while remaining > 0:
-                    chunk = f.read(min(65536, remaining))
+                    chunk = f.read(min(chunk_size, remaining))
                     if not chunk:
                         break
                     self.wfile.write(chunk)
                     remaining -= len(chunk)
         except (BrokenPipeError, ConnectionResetError):
-            pass
+            # 客户端主动断开（切视频/seek）属正常情况，但要结束该长连接。
+            self.close_connection = True
 
 
     def _serve_static_subdir(self, rel_path: str):
@@ -2166,6 +2287,10 @@ class Handler(BaseHTTPRequestHandler):
             self.api_everything_download(query)
         elif path == "/everything/api/view":
             self.api_everything_view(query)
+        elif path == "/everything/api/stream_prepare":
+            self.api_everything_stream_prepare(query)
+        elif path == "/everything/api/stream_view":
+            self.api_everything_stream_view(query)
         else:
             self.send_error(404)
 
@@ -2277,6 +2402,60 @@ class Handler(BaseHTTPRequestHandler):
         mime, file_path, _size = info
         self._send_file_stream(Path(file_path), content_type=mime, as_attachment=False)
 
+    def _resolve_stream_target(self, query: str):
+        """解析 stream 接口的 path 参数并做挂载点校验。
+
+        返回 (mime, 原文件路径) 或 None。校验对象始终是**原视频**，
+        客户端无法直接指定缓存文件，避免绕过挂载点越权读取。
+        """
+        user = self._require_user()
+        if not user:
+            self._send_error(401, "未登录")
+            return None
+        params = urllib.parse.parse_qs(query)
+        path = params.get("path", [""])[0]
+        mount_points = self._get_mount_points_for_user(user)
+        info = get_file_info(path, mount_points)
+        if not info:
+            self._send_error(403, "禁止访问")
+            return None
+        mime, file_path, _size = info
+        return mime, file_path
+
+    def api_everything_stream_prepare(self, query: str):
+        """按需生成 faststart 缓存副本并回报进度，原视频不会被修改。
+
+        前端轮询此接口：state 为 ready / not_needed 时改播 stream_view，
+        为 unavailable / error 时直接回退播放原文件。
+        """
+        resolved = self._resolve_stream_target(query)
+        if resolved is None:
+            return
+        _mime, file_path = resolved
+        try:
+            status = video_stream.prepare_stream(file_path)
+        except Exception as e:
+            status = {"state": video_stream.STATE_ERROR, "progress": 0, "error": str(e)}
+        status["success"] = True
+        self._send_json(200, status, self._extra_headers() or None)
+
+    def api_everything_stream_view(self, query: str):
+        """播放 faststart 缓存副本；尚未就绪时回退播放原文件。"""
+        resolved = self._resolve_stream_target(query)
+        if resolved is None:
+            return
+        mime, file_path = resolved
+        cached = None
+        try:
+            cached = video_stream.cached_copy(file_path)
+        except Exception:
+            cached = None
+        if cached:
+            self._send_file_stream(Path(cached), content_type=mime, as_attachment=False)
+        else:
+            # 副本还没生成好，直接播原文件，避免卡在黑屏。
+            self._send_file_stream(Path(file_path), content_type=mime, as_attachment=False)
+
     def api_everything_upload(self):
         user = self._require_user()
         if not user:
@@ -2370,6 +2549,73 @@ class Handler(BaseHTTPRequestHandler):
         result = self.app.video.stop()
         self._send_json(200 if result.get("ok") else 409, {"success": bool(result.get("ok")), **result},
                         self._extra_headers() or None)
+
+    def api_video_relay(self):
+        """把下载完成的文件从模块临时目录搬到目标目录。
+
+        本机有一条按路径划界的策略：位于 SelfServer 项目目录内的可执行文件
+        不能写用户数据目录（Downloads 等），而同一份二进制换个位置就能写。
+        因此模块先把文件落在项目盘内的临时目录，再由宿主（宿主身份的进程不受
+        该限制）代为搬运。严格校验两侧路径，避免被当成任意文件读写接口。
+        """
+        # 令牌先行。模块是独立进程，调用本接口时不会携带宿主会话 Cookie，
+        # 早前先查会话 → 搬运必然 401「未登录」，表现为「视频已完整下载却搬不进目录」，
+        # 而文件被留在模块临时目录里。调用方身份改由令牌保证：它在宿主启动时随机生成、
+        # 只通过环境变量注入模块进程，路径边界照旧逐项校验。
+        token = self.headers.get("X-Relay-Token") or ""
+        if not token or not secrets.compare_digest(token, self.app.video.relay_token):
+            self._send_error(403, "搬运令牌无效")
+            return
+        user = self._video_user()
+        # 浏览器直连（带会话）按该用户的挂载点判定；模块搬运（无会话）退化为
+        # 「目标必须落在任一已配置挂载点内」，避免普通用户独有的挂载点被误拒。
+        if user:
+            mounts = self._get_mount_points_for_user(user)
+        else:
+            mounts = {p: p for p in self._all_known_mount_paths()}
+        data = self._read_json()
+        source = str(data.get("source") or "").strip()
+        target = str(data.get("target") or "").strip()
+        if not source or not target:
+            self._send_error(400, "source 与 target 必填")
+            return
+        # 源：必须是模块临时目录下的文件
+        temp_root = (self.app.video.module_dir / "bin" / ".tmp").resolve()
+        uploads_root = None
+        try:
+            uploads_root = (self.app.video.project_dir / "upload").resolve()
+        except OSError:
+            uploads_root = None
+        try:
+            src = Path(source).resolve()
+        except OSError:
+            self._send_error(400, "source 非法")
+            return
+        if not src.is_file() or not (self._is_under(src, temp_root) or (uploads_root and self._is_under(src, uploads_root))):
+            self._send_error(403, "source 不在允许搬运的目录内")
+            return
+        # 目标：必须在可见挂载点内（无会话时按全部已知挂载点，见上）
+        if not is_path_safe(target, mounts):
+            self._send_error(403, "该目录不在你可见的挂载点范围内")
+            return
+        dst = Path(target)
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.exists():
+                dst.unlink()
+            shutil.move(str(src), str(dst))
+        except OSError as e:
+            self._send_error(500, "搬运失败：%s" % e)
+            return
+        self._send_json(200, {"success": True, "path": str(dst)})
+
+    @staticmethod
+    def _is_under(path: Path, root: Path) -> bool:
+        try:
+            path.relative_to(root)
+            return True
+        except ValueError:
+            return False
 
     def api_video_directory(self):
         user = self._video_user()

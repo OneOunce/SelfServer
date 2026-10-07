@@ -56,7 +56,7 @@
                         <div class="profile-name" id="nav-username"></div>
                         <div class="profile-bio" id="nav-bio"></div>
                     </div>
-                    <div class="avatar-wrap avatar-large" id="nav-avatar-wrap">
+                    <div class="avatar-wrap avatar-large avatar-clip" id="nav-avatar-wrap" title="点击：把本机剪贴板内容同步到服务器剪贴板">
                         <img id="nav-avatar" src="" alt="" draggable="false">
                         <div id="nav-avatar-fallback" class="avatar-fallback"></div>
                     </div>
@@ -130,6 +130,19 @@
                         <button type="submit">保存</button>
                     </div>
                 </form>
+            </div>
+        </div>
+
+        <!-- 剪贴板同步：浏览器不能直接读剪贴板（非 localhost 访问 / 未授权）时的手动粘贴兜底 -->
+        <div id="clip-modal" class="modal hidden">
+            <div class="modal-content card">
+                <h2>同步剪贴板到服务器</h2>
+                <p class="clip-hint">当前页面无法自动读取剪贴板（非 localhost 访问或未授权）。请在下面按 Ctrl+V 粘贴内容，再上传到服务器剪贴板；之后在服务器端直接 Ctrl+V 即可粘贴。</p>
+                <textarea id="clip-text" rows="6" placeholder="在此粘贴内容（Ctrl+V）"></textarea>
+                <div class="form-actions">
+                    <button type="button" id="btn-close-clip">取消</button>
+                    <button type="button" id="btn-send-clip">上传到服务器</button>
+                </div>
             </div>
         </div>
     </div>

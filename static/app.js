@@ -32,6 +32,9 @@ function formatPostTime(ts) {
 }
 
 
+// 左侧面板的偏好（当前模块 / 展开收起 / 自动跟随）按用户隔离存储，
+// key 形如 selfserver.module.autofollow.20010719，切换账号互不影响。
+const MODULE_KEY = 'selfserver.module';
 const MODULE_AUTO_FOLLOW_KEY = 'selfserver.module.autofollow';
 const MODULE_EXPANDED_KEY = 'selfserver.module.expanded';
 
@@ -156,17 +159,31 @@ const app = {
         this.bookmarksManager.load();
         this.resourcesManager.render();
         this.postsManager.load();
-        this.restoreModule();
+        // 用户身份已就绪，此时才按该账号自己的偏好恢复面板与模块
+        this._applyUserModulePrefs();
     },
 
     /** 恢复上次停留的模块；游客与失效记录回落到「动态」。 */
     restoreModule() {
         let saved = 'moments';
-        try { saved = localStorage.getItem('selfserver.module') || 'moments'; } catch (e) { /* 隐私模式下忽略 */ }
+        try { saved = localStorage.getItem(this._prefKey(MODULE_KEY)) || 'moments'; } catch (e) { /* 隐私模式下忽略 */ }
         const allowed = this.moduleList().some(m => m.id === saved);
         this.currentModule = '__init__';
         this.switchModule(allowed ? saved : 'moments');
         this._syncRail();
+    },
+
+    /** 登录、退出或换账号后，按该用户自己的偏好重置面板状态与当前模块。 */
+    _applyUserModulePrefs() {
+        this._migrateLegacyPrefs();
+        this.moduleAutoFollow = this._readModuleFlag(MODULE_AUTO_FOLLOW_KEY, true);
+        const savedExpanded = this._readModuleFlag(MODULE_EXPANDED_KEY, null);
+        this.moduleExpanded = savedExpanded === null ? !this.moduleNarrow : savedExpanded;
+        // 记录该用户是否设过展开偏好：没设过时跨越窄屏断点仍走默认形态
+        this._prefExpandedSet = savedExpanded !== null;
+        this._setRailCollapsed(false);
+        this._setScrollHidden(false);
+        this.restoreModule();
     },
 
     normalizeImageUrl(path) {
@@ -262,6 +279,9 @@ const app = {
 
     async logout() {
         await API.post('/api/logout');
+        // 清掉身份后，下一次读写的偏好命名空间回到 anon，避免写进上一个账号
+        this.user = null;
+        this.currentModule = 'moments';
         this.showAuth();
     },
 
@@ -285,6 +305,46 @@ const app = {
         } else {
             alert(data.error || data.message || '备份失败');
         }
+    },
+
+    // 点击头像：把「本机剪贴板」的文本推到服务器机器的剪贴板，
+    // 之后在服务器端直接 Ctrl+V 就能粘出同一份内容。
+    async copyClipboardToServer() {
+        let text = '';
+        try {
+            if (!navigator.clipboard || !navigator.clipboard.readText) {
+                throw new Error('浏览器不支持读取剪贴板');
+            }
+            text = await navigator.clipboard.readText();
+        } catch (e) {
+            // 非安全上下文（http://局域网 IP）或用户拒绝授权：退回手动粘贴
+            this.openClipModal();
+            return;
+        }
+        if (!text) {
+            alert('本机剪贴板是空的');
+            return;
+        }
+        await this.pushClipboardToServer(text);
+    },
+
+    async pushClipboardToServer(text) {
+        const data = await API.post('/api/clipboard', { text });
+        if (data.success) {
+            alert(`已把 ${data.chars} 个字符写入服务器剪贴板，服务器端可直接粘贴`);
+            return true;
+        }
+        alert(data.error || data.message || '同步失败');
+        return false;
+    },
+
+    openClipModal() {
+        const modal = document.getElementById('clip-modal');
+        if (!modal) return;
+        const textarea = document.getElementById('clip-text');
+        textarea.value = '';
+        modal.classList.remove('hidden');
+        textarea.focus();
     },
 
     setupModalDismiss(modalOverlay, closeFn) {
@@ -320,12 +380,12 @@ const app = {
         this.moduleMenu = document.getElementById('module-menu');
         if (!this.moduleRail || !this.moduleGrid) return;
 
-        this.moduleAutoFollow = this._readModuleFlag(MODULE_AUTO_FOLLOW_KEY, true);
+        // 这里只给默认值；真正的偏好要等 checkSession 拿到用户后按 uid 读取，
+        // 否则同一浏览器里的多个账号会共用同一份状态。
         this.moduleNarrow = window.innerWidth <= 900;
-        // 窄屏面板是底部标签栏，收起时整条隐藏；宽屏默认展开。
-        // 已存过则沿用用户上次的收放选择。
-        const savedExpanded = this._readModuleFlag(MODULE_EXPANDED_KEY, null);
-        this.moduleExpanded = savedExpanded === null ? !this.moduleNarrow : savedExpanded;
+        this.moduleAutoFollow = true;
+        this._prefExpandedSet = false;
+        this.moduleExpanded = !this.moduleNarrow;
         this.moduleScrollTimer = null;
 
         this.moduleGrid.onclick = (e) => {
@@ -376,7 +436,7 @@ const app = {
             const narrow = window.innerWidth <= 900;
             if (narrow === this.moduleNarrow) return;
             this.moduleNarrow = narrow;
-            if (savedExpanded === null) this.moduleExpanded = !narrow;
+            if (!this._prefExpandedSet) this.moduleExpanded = !narrow;
             this._syncRail();
         });
     },
@@ -439,15 +499,43 @@ const app = {
         this.moduleRail.classList.toggle('is-scroll-hidden', hidden);
     },
 
+    /** 偏好存储的命名空间：登录用户用 uid，未登录落到 anon。 */
+    _prefScope() {
+        return (this.user && this.user.uid) ? String(this.user.uid) : 'anon';
+    },
+
+    _prefKey(base) {
+        return base + '.' + this._prefScope();
+    },
+
+    /** 旧版本把偏好存在全局 key 上（同浏览器多账号共用）。
+        给每个账号各留一份旧值，之后读写都走带 uid 的 key。 */
+    _migrateLegacyPrefs() {
+        for (const base of [MODULE_KEY, MODULE_AUTO_FOLLOW_KEY, MODULE_EXPANDED_KEY]) {
+            const scoped = this._prefKey(base);
+            try {
+                if (localStorage.getItem(scoped) !== null) continue;
+                const legacy = localStorage.getItem(base);
+                if (legacy !== null) localStorage.setItem(scoped, legacy);
+            } catch (e) { /* 隐私模式下忽略 */ }
+        }
+    },
+
     /** 读取持久化的开关值；fallback 为 null 表示「尚未设置过」。 */
     _readModuleFlag(key, fallback) {
         try {
-            const raw = localStorage.getItem(key);
+            const raw = localStorage.getItem(this._prefKey(key));
             if (raw === null || raw === undefined) return fallback;
             return raw === '1';
         } catch (e) {
             return fallback;
         }
+    },
+
+    _writeModuleFlag(key, value) {
+        try {
+            localStorage.setItem(this._prefKey(key), value ? '1' : '0');
+        } catch (e) { /* 隐私模式下忽略 */ }
     },
 
     /** 同步导航栏的展开状态与按钮文案，并把状态持久化。 */
@@ -464,11 +552,9 @@ const app = {
         // 窄屏展开时才需要给主体留出底部空间
         const mainView = document.getElementById('main-view');
         if (mainView) mainView.classList.toggle('has-module-rail', this.moduleNarrow && expanded);
-        // 所有状态变更都汇聚到这里，顺带落盘
-        try {
-            localStorage.setItem(MODULE_AUTO_FOLLOW_KEY, this.moduleAutoFollow ? '1' : '0');
-            localStorage.setItem(MODULE_EXPANDED_KEY, expanded ? '1' : '0');
-        } catch (e) { /* 隐私模式下忽略 */ }
+        // 所有状态变更都汇聚到这里，顺带落盘（写到当前用户自己的命名空间）
+        this._writeModuleFlag(MODULE_AUTO_FOLLOW_KEY, this.moduleAutoFollow);
+        this._writeModuleFlag(MODULE_EXPANDED_KEY, expanded);
     },
 
     moduleList() {
@@ -511,7 +597,7 @@ const app = {
             if (previous === 'video') window.VideoModule.deactivate();
             if (target.id === 'video') window.VideoModule.activate();
         }
-        try { localStorage.setItem('selfserver.module', target.id); } catch (e) { /* 隐私模式下忽略 */ }
+        try { localStorage.setItem(this._prefKey(MODULE_KEY), target.id); } catch (e) { /* 隐私模式下忽略 */ }
         this.renderModuleGrid();
     },
 
@@ -526,6 +612,19 @@ const app = {
         if (coverMenu) coverMenu.onclick = (e) => e.stopPropagation();
         document.getElementById('btn-close-settings').onclick = () => document.getElementById('settings-modal').classList.add('hidden');
         this.setupModalDismiss(document.getElementById('settings-modal'), () => document.getElementById('settings-modal').classList.add('hidden'));
+        const avatarWrap = document.getElementById('nav-avatar-wrap');
+        if (avatarWrap) avatarWrap.onclick = () => this.copyClipboardToServer();
+        const clipModal = document.getElementById('clip-modal');
+        if (clipModal) {
+            const closeClip = () => clipModal.classList.add('hidden');
+            document.getElementById('btn-close-clip').onclick = closeClip;
+            document.getElementById('btn-send-clip').onclick = async () => {
+                const text = document.getElementById('clip-text').value;
+                if (!text) { alert('请先在文本框里粘贴内容'); return; }
+                if (await this.pushClipboardToServer(text)) closeClip();
+            };
+            this.setupModalDismiss(clipModal, closeClip);
+        }
         document.getElementById('settings-form').onsubmit = (e) => { e.preventDefault(); this.saveSettings(); };
         document.getElementById('btn-change-password').onclick = () => this.changePassword();
         document.getElementById('cover-image').onclick = (e) => {
