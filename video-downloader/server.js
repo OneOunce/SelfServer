@@ -311,6 +311,38 @@ function findXiaohongshuCookieBrowsers() {
 
 const XHS_COOKIE_BROWSERS = findXiaohongshuCookieBrowsers();
 
+// ── 下载通道 ──
+// 以前各站点的"降级链"写死在代码里：抖音是 游客分享页 → 隔离匿名会话 → 登录态 yt-dlp →
+// 临时浏览器抓地址，通用站点是 yt-dlp → 临时浏览器识别网页资源。现在把每条都拆成
+// 可单独选择的通道：前端下拉列表指定，选定的通道失败就失败，**不再自动切换**。
+// auto（默认）保持原来的降级行为，不影响常规使用。
+const CHANNELS = [
+  { id: 'auto', group: '默认', label: '自动（按站点依次降级）', sites: [] },
+  { id: 'douyin-visitor', group: '抖音', label: '游客分享页（上游主路径）', sites: ['douyin'] },
+  { id: 'douyin-anonymous', group: '抖音', label: '隔离匿名临时会话（H.264）', sites: ['douyin'] },
+  { id: 'douyin-cookie', group: '抖音', label: '登录态 yt-dlp（cookies.txt）', sites: ['douyin'] },
+  { id: 'douyin-browser', group: '抖音', label: '临时浏览器抓播放地址', sites: ['douyin'] },
+  { id: 'xhs-public', group: '小红书', label: '公开通道（不带登录态）', sites: ['xhs'] },
+  { id: 'xhs-cookie', group: '小红书', label: '登录态（读本机浏览器 Cookie）', sites: ['xhs'] },
+  { id: 'yangshipin', group: '央视频', label: '专用通道（央视频接口）', sites: ['yangshipin'] },
+  { id: 'ytdlp', group: '通用', label: 'yt-dlp（B站 / YouTube / 其它）', sites: ['any'] },
+  { id: 'browser-discovery', group: '通用', label: '临时浏览器识别网页资源', sites: ['any'] },
+];
+
+function channelById(id) {
+  return CHANNELS.find((item) => item.id === String(id || '')) || null;
+}
+
+// 手选通道与链接是否匹配；auto 与 any 类通道一律放行
+function channelFits(channel, url) {
+  if (!channel || !channel.sites.length) return true;
+  if (channel.sites.includes('any')) return true;
+  if (channel.sites.includes('douyin') && isDouyinUrl(url)) return true;
+  if (channel.sites.includes('xhs') && isXiaohongshuUrl(url)) return true;
+  if (channel.sites.includes('yangshipin') && yangshipin.isYangshipinUrl(url)) return true;
+  return false;
+}
+
 // ── cookies.txt：用户显式提供的登录态 ──
 // 约定放在模块根目录，格式为 Netscape cookies.txt（浏览器扩展导出）。
 // 有了它就不必再折腾 --cookies-from-browser：Chromium 124+ 的 App-Bound 加密
@@ -840,7 +872,7 @@ async function prepareDouyinMix(job) {
       let active = false;
       for (const other of jobs.values()) if (other.url === url && isActive(other)) { active = true; break; }
       if (active) continue;
-      newJob(url, job.dir, { mixIndex: item.episode, mixTotal: mix.total });
+      newJob(url, job.dir, { mixIndex: item.episode, mixTotal: mix.total, channel: job.channel });
       queued += 1;
     }
     const where = mine ? `当前第 ${mine.episode} 集` : '当前视频';
@@ -1404,9 +1436,72 @@ function startJob(job) {
   job.status = 'running';
   job.phase = '准备下载';
   const guard = (runner) => { try { runner(); } catch (error) { onJobCrash(job, error); } };
+  // 手选通道：只跑这一条，失败不自动切换（channel 已在建任务时校验过与链接匹配）
+  const channel = job.channel || 'auto';
+  if (channel !== 'auto') {
+    switch (channel) {
+      case 'douyin-visitor':
+      case 'douyin-anonymous':
+      case 'douyin-cookie':
+      case 'douyin-browser':
+        return guard(() => runDouyinChannel(job, channel));
+      case 'xhs-public':
+        return guard(() => runYtdlpJob(job, { cookieBrowsers: [], singleChannel: true }));
+      case 'xhs-cookie':
+        return guard(() => runYtdlpJob(job, {
+          cookieBrowsers: XHS_COOKIE_BROWSERS,
+          startWithCookie: XHS_COOKIE_BROWSERS.length > 0,
+          singleChannel: true,
+        }));
+      case 'yangshipin':
+        return guard(() => runYangshipinJob(job));
+      case 'browser-discovery':
+        return guard(() => {
+          job.phase = '临时浏览器识别网页资源';
+          discoverPageVideo(job)
+            .then((info) => runYtdlpJob(job, { ...info, singleChannel: true }))
+            .catch((error) => { job.status = 'error'; job.phase = '失败'; job.err = error.message; });
+        });
+      case 'ytdlp':
+      default:
+        return guard(() => runYtdlpJob(job, { singleChannel: true }));
+    }
+  }
   if (yangshipin.isYangshipinUrl(job.url)) return guard(() => runYangshipinJob(job));
   if (isDouyinUrl(job.url)) return guard(() => runDouyinJob(job));
   return guard(() => runYtdlpJob(job));
+}
+
+// 手选的抖音通道：只走指定的一条，失败就是失败，不再往下退
+async function runDouyinChannel(job, channel) {
+  if (job.downloadMix && !job.mixPrepared) await prepareDouyinMix(job);
+  try {
+    if (channel === 'douyin-visitor') {
+      job.phase = '抖音 · 游客分享页';
+      const info = await getDouyinVideoInfo(job.url);
+      await saveDouyinToDir(job, info, '下载抖音视频（游客分享页）');
+      return;
+    }
+    const id = await resolveDouyinId(job.url);
+    if (!id) throw new Error('没能从链接里识别出抖音视频编号');
+    if (channel === 'douyin-anonymous') {
+      job.phase = '抖音 · 隔离匿名临时会话';
+      const info = await getDouyinAnonymousVideoInfo(id);
+      await saveDouyinToDir(job, info, '下载抖音视频（隔离匿名会话）');
+      return;
+    }
+    if (channel === 'douyin-browser') {
+      job.phase = '抖音 · 临时浏览器抓播放地址';
+      const info = await getDouyinMediaInfo(id);
+      await saveDouyinToDir(job, info, '下载抖音视频（浏览器地址）');
+      return;
+    }
+    // douyin-cookie：登录态 yt-dlp（cookies.txt），禁止再退到浏览器通道
+    job.phase = '抖音 · 登录态 yt-dlp';
+    runYtdlpJob(job, { douyinFallback: true, cookieBrowsers: [], singleChannel: true });
+  } catch (error) {
+    finishDouyinError(job, new Error(`${error.message}（已按所选通道停止，未自动切换到其它通道）`));
+  }
 }
 
 // 有空位就按提交顺序把排队任务拉起来，直到并发数再次满。
@@ -1465,6 +1560,8 @@ function newJob(url, dir, options = {}) {
   const job = {
     id, url, name: url, pct: 0, speed: '', eta: '', status: 'queued', err: '', file: '', dir, stageDir,
     merging: false, phase: '排队中', attempt: 1, t: Date.now(),
+    // 手选的下载通道（auto = 保持原来的降级链）
+    channel: channelById(options.channel) ? String(options.channel) : 'auto',
     // 合集相关：勾选标记、该视频在合集里的集号与总集数、给界面看的说明
     downloadMix: options.downloadMix === true,
     mixIndex: Number(options.mixIndex) || 0,
@@ -1622,7 +1719,7 @@ function runYtdlpJob(job, options = {}) {
         && /No video formats found|login|log in|cookie|captcha|forbidden|HTTP Error 403|initial state|Unsupported URL|sign in/i.test(errTail);
       // 抖音已确认游客通道不可用：进入登录态模式后，把本机可用的浏览器逐个试完
       const douyinWantsCookie = !!options.douyinFallback && cookieIndex + 1 < cookieBrowsers.length;
-      if (!options.fromBrowser && browserDiscovery.eligible(url, errTail)) {
+      if (!options.fromBrowser && !options.singleChannel && browserDiscovery.eligible(url, errTail)) {
         job.pct = 0; job.speed = ''; job.eta = ''; job.merging = false;
         discoverPageVideo(job).then(info => runYtdlpJob(job, info)).catch(error => {
           job.status = 'error'; job.phase = '失败'; job.err = error.message;
@@ -1636,7 +1733,7 @@ function runYtdlpJob(job, options = {}) {
         return setTimeout(() => startAttempt(attempt + 1, cookieIndex + 1), 300);
       }
       // 抖音：登录态通道全部失败后，改用临时浏览器抓媒体请求地址
-      if (options.douyinFallback && !job.douyinBrowserTried) {
+      if (options.douyinFallback && !options.singleChannel && !job.douyinBrowserTried) {
         job.douyinBrowserTried = true;
         job.cookieErrText = describeDownloadError(message);
         job.phase = '登录态未成功，改用临时浏览器抓取播放地址';
@@ -1712,6 +1809,12 @@ button:disabled{opacity:.45;cursor:default;transform:none}
 .mixopt{display:flex;align-items:center;gap:7px;margin:12px 2px 0;color:var(--tx2);font-size:12px;cursor:pointer;user-select:none;-webkit-user-select:none}
 .mixopt input{width:auto;margin:0;flex:none;accent-color:var(--blue)}
 .mixnote{margin:8px 2px 0;color:var(--tx2);font-size:11px;line-height:1.5}
+.chrow{display:flex;align-items:center;gap:10px;margin-bottom:14px}
+.chrow .label{margin:0;flex:none}
+.chrow select{flex:1;min-width:0;height:40px;background:var(--field);border:1px solid var(--line);border-radius:11px;padding:0 12px;color:var(--tx);font:inherit;font-size:13px;outline:none;cursor:pointer}
+.chrow select:focus{background:var(--surface-solid);border-color:var(--blue);box-shadow:0 0 0 4px rgba(0,113,227,.14)}
+.chrow .hint{flex:none;color:var(--tx3);font-size:11px}
+.chbadge{display:inline-block;margin-left:6px;padding:1px 7px;border:1px solid var(--line);border-radius:999px;color:var(--tx3);font-size:10px}
 .mixbar{display:flex;align-items:center;gap:10px;margin:12px 2px 0}
 .mixbar button{flex:none;padding:5px 11px;font-size:12px;border-radius:999px}
 .sniffcard{background:var(--surface);border:1px solid var(--line);border-radius:17px;padding:14px 16px;margin-top:14px}
@@ -1771,6 +1874,11 @@ button:disabled{opacity:.45;cursor:default;transform:none}
 </header>
 -->
 <main class="card">
+  <div class="chrow">
+    <label class="label" for="channel">下载通道</label>
+    <select id="channel" title="指定只走哪一条下载通道；选定后失败也不会自动切换"></select>
+    <span class="hint">失败不自动切换</span>
+  </div>
   <label class="label" for="url">把视频链接贴在这里</label>
   <div class="row">
     <input id="url" type="text" placeholder="粘贴抖音、小红书、B站、YouTube 等视频链接" autocomplete="off" autofocus>
@@ -1802,9 +1910,17 @@ const API_TOKEN=${JSON.stringify(API_TOKEN)};
    而下面的请求写的都是绝对根路径。这里从当前地址推导基址，独立运行（挂在根路径）时基址为空，
    行为与上游一致。 */
 const API_BASE=(()=>{const p=new URL('.',location.href).pathname;return p.endsWith('/')?p.slice(0,-1):p;})();
+/* 下载通道：清单由服务端给（与后端 CHANNELS 同一份），选择记在本机 localStorage */
+const CHANNELS=${JSON.stringify(CHANNELS.map(({ id, group, label }) => ({ id, group, label })))};
+const CH_LABEL=(()=>{const m={};CHANNELS.forEach(c=>{m[c.id]=c.group==='默认'?c.label:(c.group+' · '+c.label);});return m;})();
+function chosenChannel(){const sel=$('#channel');return (sel&&sel.value)||'auto';}
+(function(){const sel=$('#channel');if(!sel)return;const groups=new Map();
+  CHANNELS.forEach(c=>{let g=groups.get(c.group);if(!g){g=document.createElement('optgroup');g.label=c.group;groups.set(c.group,g);sel.appendChild(g);}const o=document.createElement('option');o.value=c.id;o.textContent=c.label;g.appendChild(o);});
+  try{const saved=localStorage.getItem('vd-channel');if(saved&&CHANNELS.some(c=>c.id===saved))sel.value=saved;}catch{}
+  sel.onchange=()=>{try{localStorage.setItem('vd-channel',sel.value);}catch{}};})();
 async function api(p,body){const r=await fetch(API_BASE+p,body?{method:'POST',headers:{'Content-Type':'application/json','X-Video-Downloader-Token':API_TOKEN},body:JSON.stringify(body)}:undefined);const data=await r.json();if(!r.ok)throw new Error(data.err||('HTTP '+r.status));return data;}
 async function refreshConf(){const c=await api('/api/config');$('#dir').textContent=c.dir;
-  $('#foot').innerHTML='小伊做的小工具 · <a href="https://github.com/Lyee0011/leetools">开源于 GitHub</a><br>本地运行，文件不上传；请只下载你有权保存的内容。<details class="status"><summary>查看运行状态</summary>引擎 yt-dlp <span class="badge '+(c.ytdlp?'on">✓':'off">缺失')+'</span> 高清合并 <span class="badge '+(c.ffmpeg?'on">✓':'off">无ffmpeg')+'</span> YouTube 运行时 <span class="badge '+(c.jsRuntime?'on">✓':'off">缺失')+'</span> 代理 <span class="badge '+(c.proxy?'on">已连 '+esc(c.proxyPort||''):'off">未开')+'</span><br>抖音使用隔离游客通道；小红书公开通道优先，受限时自动只读浏览器登录状态且不保存 Cookie。</details>';}
+  $('#foot').innerHTML='小伊做的小工具 · <a href="https://github.com/Lyee0011/leetools">开源于 GitHub</a><br>本地运行，文件不上传；请只下载你有权保存的内容。<details class="status"><summary>查看运行状态</summary>引擎 yt-dlp <span class="badge '+(c.ytdlp?'on">✓':'off">缺失')+'</span> 高清合并 <span class="badge '+(c.ffmpeg?'on">✓':'off">无ffmpeg')+'</span> YouTube 运行时 <span class="badge '+(c.jsRuntime?'on">✓':'off">缺失')+'</span> 代理 <span class="badge '+(c.proxy?'on">已连 '+esc(c.proxyPort||''):'off">未开')+'</span><br>下载通道可在上方下拉框指定：默认「自动」按站点依次降级，手动指定后失败不会自动切换；小红书登录态只在本机读取、不保存不上传 Cookie。</details>';}
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 function render(list){$('#clearHistory').disabled=list.some(j=>j.status==='running');$('#jobs').innerHTML=list.length?list.map(j=>{
   const running=(j.phase?esc(j.phase)+' · ':'')+j.pct.toFixed(1)+'% '+(j.speed?'· '+esc(j.speed):'')+' '+(j.eta&&j.eta!=='Unknown'?'ETA '+esc(j.eta):'');
@@ -1813,7 +1929,8 @@ function render(list){$('#clearHistory').disabled=list.some(j=>j.status==='runni
   const detail=j.status==='staged'?(j.note?'<div class="warn">'+esc(j.note)+'</div>':''):(j.err?'<div class="err">'+esc(j.err)+'</div>':'');
   const mixLine=j.mixNote?'<div class="mixnote">'+esc(j.mixNote)+'</div>':'';
   const action=j.status==='done'||j.status==='staged'?'<a href="#" data-reveal-job="'+esc(j.id)+'">打开文件所在位置</a>':j.status==='error'?'<a href="#" data-retry-job="'+esc(j.id)+'">再试一次</a>':'';
-  return '<div class="job '+esc(j.status)+'"><div class="name">'+esc(j.name)+'</div><div class="bar"><i style="width:'+j.pct+'%"></i></div><div class="meta"><span>'+st+'</span>'+action+'</div>'+mixLine+detail+'</div>';
+  const chBadge=j.channel&&j.channel!=='auto'?'<span class="chbadge">'+esc(CH_LABEL[j.channel]||j.channel)+'</span>':'';
+  return '<div class="job '+esc(j.status)+'"><div class="name">'+esc(j.name)+chBadge+'</div><div class="bar"><i style="width:'+j.pct+'%"></i></div><div class="meta"><span>'+st+'</span>'+action+'</div>'+mixLine+detail+'</div>';
 }).join(''):'<div class="empty">还没有下载记录，贴一个链接试试。</div>';$('#jobs').querySelectorAll('[data-reveal-job]').forEach(a=>a.addEventListener('click',e=>{e.preventDefault();api('/api/reveal',{id:a.dataset.revealJob});}));
 $('#jobs').querySelectorAll('[data-retry-job]').forEach(a=>a.addEventListener('click',async e=>{e.preventDefault();if(a.dataset.busy)return;a.dataset.busy='1';a.textContent='正在重试…';try{await api('/api/retry',{id:a.dataset.retryJob});tick();}catch(error){const field=$('#formErr');field.textContent=error.message;field.classList.add('show');a.textContent='重试';delete a.dataset.busy;}}));}
 $('#clearHistory').onclick=async()=>{const btn=$('#clearHistory');if(btn.disabled)return;btn.disabled=true;btn.textContent='正在清空…';try{await api('/api/clear-history',{});await tick();}catch(error){const field=$('#formErr');field.textContent=error.message||'清空记录失败';field.classList.add('show');}finally{btn.textContent='清空记录（不会删视频）';}};
@@ -1837,12 +1954,12 @@ function renderSniffs(list){
   }).join('');
   box.querySelectorAll('input[data-sniff]').forEach(cb=>{cb.onchange=()=>{const set=selOf(cb.dataset.sniff),ep=Number(cb.dataset.ep);if(cb.checked)set.add(ep);else set.delete(ep);const go=box.querySelector('[data-sniff-go="'+cb.dataset.sniff+'"]');if(go)go.textContent='下载所选（'+set.size+'）';const all=box.querySelector('[data-sniff-all="'+cb.dataset.sniff+'"]'),s=shown.find(x=>x.id===cb.dataset.sniff);if(all&&s)all.textContent=set.size===s.episodes.length?'取消全选':'全选';};});
   box.querySelectorAll('[data-sniff-all]').forEach(btn=>{btn.onclick=()=>{const s=shown.find(x=>x.id===btn.dataset.sniffAll);if(!s)return;const set=selOf(s.id);if(set.size===s.episodes.length)set.clear();else s.episodes.forEach(e=>set.add(e.episode));renderSniffs(list);};});
-  box.querySelectorAll('[data-sniff-go]').forEach(btn=>{btn.onclick=async()=>{const id=btn.dataset.sniffGo,set=selOf(id);if(!set.size){sniffMsgs.set(id,'请先勾选要下载的剧集');renderSniffs(list);return;}btn.disabled=true;btn.textContent='正在加入队列…';try{const r=await api('/api/mix-download',{id,episodes:[...set]});sniffMsgs.set(id,'已加入下载队列 '+r.queued+' 集'+(r.skipped?'（另有 '+r.skipped+' 集已在队列里）':''));}catch(e){sniffMsgs.set(id,e.message||'加入队列失败');}renderSniffs(list);tick();};});
+  box.querySelectorAll('[data-sniff-go]').forEach(btn=>{btn.onclick=async()=>{const id=btn.dataset.sniffGo,set=selOf(id);if(!set.size){sniffMsgs.set(id,'请先勾选要下载的剧集');renderSniffs(list);return;}btn.disabled=true;btn.textContent='正在加入队列…';try{const r=await api('/api/mix-download',{id,episodes:[...set],channel:chosenChannel()});sniffMsgs.set(id,'已加入下载队列 '+r.queued+' 集'+(r.skipped?'（另有 '+r.skipped+' 集已在队列里）':''));}catch(e){sniffMsgs.set(id,e.message||'加入队列失败');}renderSniffs(list);tick();};});
   box.querySelectorAll('[data-sniff-close]').forEach(btn=>{btn.onclick=()=>{hiddenSniffs.add(btn.dataset.sniffClose);renderSniffs(list);};});
 }
 $('#sniff').onclick=async()=>{const input=$('#url'),err=$('#formErr'),btn=$('#sniff'),u=input.value.trim();if(!u){err.textContent='先把合集里任意一集的链接贴在上面的输入框里';err.classList.add('show');return;}err.classList.remove('show');err.textContent='';btn.disabled=true;btn.textContent='嗅探中…';try{const r=await api('/api/mix-sniff',{url:u});sniffMsgs.set(r.id,'已开始枚举（约 20 秒～2 分钟），完成后在下面勾选');tick();}catch(e){err.textContent=e.message||'嗅探失败';err.classList.add('show');}finally{btn.disabled=false;btn.textContent='嗅探合集';}};
 async function tick(){const l=await api('/api/jobs');render(l);let sn=[];try{sn=await api('/api/mix-sniffs');renderSniffs(sn);}catch{}if(document.visibilityState==='visible')refreshDir();if(l.some(j=>j.status==='running'||j.status==='queued')||sn.some(s=>s.status==='running'))setTimeout(tick,800);else setTimeout(tick,3000);}
-$('#go').onclick=async()=>{const input=$('#url'),btn=$('#go'),err=$('#formErr'),u=input.value.trim();if(!u)return;err.classList.remove('show');err.textContent='';btn.disabled=true;btn.textContent='正在添加…';try{await api('/api/download',{url:u,mix:$('#mixAll').checked});input.value='';tick();}catch(e){err.textContent=e.message||'下载任务创建失败';err.classList.add('show');}finally{btn.disabled=false;btn.textContent='开始下载';}};
+$('#go').onclick=async()=>{const input=$('#url'),btn=$('#go'),err=$('#formErr'),u=input.value.trim();if(!u)return;err.classList.remove('show');err.textContent='';btn.disabled=true;btn.textContent='正在添加…';try{await api('/api/download',{url:u,mix:$('#mixAll').checked,channel:chosenChannel()});input.value='';tick();}catch(e){err.textContent=e.message||'下载任务创建失败';err.classList.add('show');}finally{btn.disabled=false;btn.textContent='开始下载';}};
 $('#url').addEventListener('keydown',e=>{if(e.key==='Enter')$('#go').click();});
 /* 「更改」「打开文件夹」按钮已停用，对应事件一并注释（元素不在 DOM 里，
    保留这两行会因 $('#pick') 为 null 抛错，导致后面的 refreshConf()/tick() 都不执行）。
@@ -1918,7 +2035,7 @@ function publicJob(job) {
   const { id, name, pct, speed, eta, status, err, merging, phase, attempt, note, t } = job;
   // 排队中的任务把「第几位」算进 phase，前端不必自己数队列
   const queuePos = status === 'queued' ? pendingQueue.indexOf(id) + 1 : 0;
-  return { id, name, pct, speed, eta, status, err, merging, phase: status === 'queued' ? `排队中 · 第 ${queuePos} 位` : phase, attempt, note, t, queuePos, mixNote: job.mixNote || '' };
+  return { id, name, pct, speed, eta, status, err, merging, phase: status === 'queued' ? `排队中 · 第 ${queuePos} 位` : phase, attempt, note, t, queuePos, mixNote: job.mixNote || '', channel: job.channel || 'auto' };
 }
 
 function responseHeaders(contentType, extra = {}) {
@@ -2032,6 +2149,8 @@ const server = http.createServer(async (req, res) => {
     proxyPort: ACTIVE_PROXY ? (ACTIVE_PROXY.match(/:(\d+)\/?$/) || [])[1] || '' : '',
     xiaohongshu: true,
     yangshipin: true,
+    // 通道清单交给页面渲染下拉列表，避免两侧各写一份
+    channels: CHANNELS.map(({ id, group, label }) => ({ id, group, label })),
   });
   if (req.method === 'GET' && req.url === '/api/jobs') return json(res, [...jobs.values()].sort((a, b) => b.t - a.t).slice(0, 30).map(publicJob));
   if (req.method === 'GET' && req.url === '/api/mix-sniffs') return json(res, [...sniffs.values()].sort((a, b) => b.t - a.t).slice(0, 10).map(publicSniff));
@@ -2059,7 +2178,7 @@ const server = http.createServer(async (req, res) => {
     const previous = typeof b.id === 'string' ? jobs.get(b.id) : null;
     if (!previous || previous.status !== 'error') return json(res, { err: '没有找到可重试的失败任务' }, 400);
     for (const j of jobs.values()) if (j.url === previous.url && isActive(j)) return json(res, { id: j.id, note: '已在下载中' });
-    return json(res, { id: newJob(previous.url, previous.dir, { mixIndex: previous.mixIndex, mixTotal: previous.mixTotal }).id });
+    return json(res, { id: newJob(previous.url, previous.dir, { mixIndex: previous.mixIndex, mixTotal: previous.mixTotal, channel: previous.channel }).id });
   }
   if (req.url === '/api/clear-history') {
     let cleared = 0;
@@ -2074,10 +2193,16 @@ const server = http.createServer(async (req, res) => {
   }
   if (req.url === '/api/download') {
     if (typeof b.url !== 'string' || b.url.length > 16384) return json(res, { err: '请提供有效长度的视频链接文本' }, 400);
+    const chosen = channelById(b.channel);
+    if (b.channel && !chosen) return json(res, { err: '未知的下载通道' }, 400);
     let url = extractUrl(b.url);
     if (!url) return json(res, { err: '没有识别到 http/https 视频链接' }, 400);
     try { const u = new URL(url); if (!/^https?:$/.test(u.protocol) || u.username || u.password) throw new Error(); }
     catch { return json(res, { err: '视频链接格式无效或包含账号密码' }, 400); }
+    // 手选通道必须与链接匹配，避免选了抖音通道却贴 B 站链接这种明显错配
+    if (chosen && !channelFits(chosen, url)) {
+      return json(res, { err: `「${chosen.label}」通道不适用于这个链接，请换回自动或选择匹配的通道` }, 400);
+    }
     if (yangshipin.isYangshipinUrl(url)) {
       try { url = yangshipin.normalizeUrl(url).href; }
       catch (error) { return json(res, { err: error.message }, 400); }
@@ -2089,7 +2214,7 @@ const server = http.createServer(async (req, res) => {
     }
     for (const j of jobs.values()) if (j.url === url && isActive(j)) return json(res, { id: j.id, note: '已在下载中' });  // 去重:同链接正在下或已排队就不重复起
     reloadConf();                                            // 以磁盘目录为准,避免用到宿主刚改过之前的旧值
-    return json(res, { id: newJob(url, conf.dir, { downloadMix: b.mix === true }).id });
+    return json(res, { id: newJob(url, conf.dir, { downloadMix: b.mix === true, channel: chosen ? chosen.id : 'auto' }).id });
   }
   if (req.url === '/api/pick-dir') {
     // 异步 spawn:选择框会一直开着直到用户操作,若用 spawnSync 会阻塞整个单线程服务(下载全假卡)
@@ -2162,6 +2287,10 @@ const server = http.createServer(async (req, res) => {
       : [];
     if (!wanted.length) return json(res, { err: '请先勾选要下载的剧集' }, 400);
     reloadConf();
+    const chosen = channelById(b.channel) || null;
+    if (chosen && record.episodes.length && !channelFits(chosen, record.episodes[0].url)) {
+      return json(res, { err: `「${chosen.label}」通道不适用于合集的剧集链接` }, 400);
+    }
     let queued = 0;
     let skipped = 0;
     for (const item of record.episodes) {
@@ -2169,7 +2298,7 @@ const server = http.createServer(async (req, res) => {
       let active = false;
       for (const other of jobs.values()) if (other.url === item.url && isActive(other)) { active = true; break; }
       if (active) { skipped += 1; continue; }   // 同一集正在下载/已在队列里就不再排一次
-      newJob(item.url, conf.dir, { mixIndex: item.episode, mixTotal: record.total });
+      newJob(item.url, conf.dir, { mixIndex: item.episode, mixTotal: record.total, channel: chosen ? chosen.id : 'auto' });
       queued += 1;
     }
     if (!queued && skipped) return json(res, { queued: 0, skipped, note: '勾选的剧集都已在下载队列里' });

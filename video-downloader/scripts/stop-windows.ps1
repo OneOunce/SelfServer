@@ -24,7 +24,11 @@ try {
             throw '仍有下载任务正在运行，请等待完成后再停止。'
         }
         $ownProcess = Get-CimInstance Win32_Process -Filter ('ProcessId=' + [int]$config.pid)
-        if (-not $ownProcess -or $ownProcess.ExecutablePath -ne $Node -or -not $ownProcess.CommandLine.Contains('"' + $ServerFile + '"')) {
+        # 宿主（SelfServer）是以 `node.exe server.js` + cwd 模块目录的方式启动的，
+        # 命令行里只有相对路径且不带引号，所以除绝对路径外也要接受裸 server.js。
+        $cmd = if ($ownProcess) { [string]$ownProcess.CommandLine } else { '' }
+        $cmdOk = $cmd.Contains($ServerFile) -or ($cmd -match '(?i)(^|[\s"])(server\.js)("|\s|$)')
+        if (-not $ownProcess -or $ownProcess.ExecutablePath -ne $Node -or -not $cmdOk) {
             throw '进程与本目录不匹配，已拒绝停止。'
         }
         Stop-Process -Id $ownProcess.ProcessId -ErrorAction Stop
