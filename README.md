@@ -99,6 +99,7 @@ python main.py
   - `0.0.0.0`：局域网内所有设备可访问。
   - `::`：IPv6 双栈监听（局域网/公网）。
 - **端口**：默认 `8080`，可自定义。
+- **HTTPS（可选）**：勾选即启用 TLS，可指定证书/私钥 PEM 路径，留空则用数据目录下的 `cert.pem` / `key.pem`。局域网内的手机等设备改用 https 打开主页后，浏览器才把页面当作安全上下文，剪贴板等受限能力才可用（详见下文「启用 HTTPS」）。
 - **数据库密码**：
   - 首次启动会要求**设置并确认密码**。
   - 后续启动需要输入密码解锁已有数据库。
@@ -126,12 +127,50 @@ python main.py --cli [选项]
 | `--db-password PASS` | 数据库密码（仅命令行传入，注意环境安全） |
 | `--no-browser` | 启动后不自动打开浏览器 |
 | `--remember-db-password` | 记住数据库密码 |
+| `--https` | 启用 HTTPS（使用配置中的证书） |
+| `--https-cert PATH` | HTTPS 证书文件（PEM），配合 `--https` |
+| `--https-key PATH` | HTTPS 私钥文件（PEM），配合 `--https` |
 
 示例：
 
 ```bash
 python main.py --cli --host 0.0.0.0 --port 8080 --db-password mypass
 ```
+
+### 启用 HTTPS
+
+服务默认是明文 HTTP。只有 https 页面才被浏览器视为「安全上下文」，手机等设备才能使用读取剪贴板之类的受限能力；局域网地址（`http://192.168.x.x`）无论怎么授权都不行。
+
+**1. 生成自签证书**（用系统里的 openssl，Windows 可借用 Git 自带的；有效期刻意设为 820 天，超过 825 天 iOS 会拒绝）：
+
+```bash
+openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 820 \
+  -subj "/CN=SelfServer" \
+  -addext "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:192.168.1.10" \
+  -keyout data/key.pem -out data/cert.pem
+```
+
+把 `IP:192.168.1.10` 换成你实际的局域网地址（`ipconfig` 查看；可写多条）。证书里的名字必须包含你访问时用的地址，否则浏览器连「继续访问」都不给。
+
+**2. 启用**：GUI 勾选「启用 HTTPS」，或在 `data/config.ini` 里设置：
+
+```ini
+[server]
+https_enabled = true
+https_cert = cert.pem
+https_key = key.pem
+```
+
+证书路径留空即使用数据目录下的 `cert.pem` / `key.pem`；相对路径按数据目录解析。仅监听地址需要同时改成 `0.0.0.0`，局域网设备才能连上。
+
+**3. 信任证书**（自签证书浏览器会报警告，点「高级 → 继续访问」也能用，但每次都有红警告）：
+
+- 本机 Windows（用户级，仅当前账户生效，可用同名的 `delstore` 移除）：
+  `certutil -user -addstore Root data\cert.pem`
+- 手机：把 `cert.pem` 传到手机安装。Android 在「设置 → 安全 → 加密与凭据 → 安装证书 → CA 证书」；iOS 安装描述文件后，还要到「设置 → 通用 → 关于本机 → 证书信任设置」里手动开启完全信任。
+- 证书里的 IP 变了（例如换了热点）需要重新生成并重新安装。
+
+**4. 注意**：启用后原来的 `http://…` 地址会失效（同一端口只跑 TLS）。另外内嵌的视频下载器是明文 http 服务，https 页面在非本机地址下无法嵌入它（浏览器阻止混合内容），模块内会给出提示，可点「新标签页打开」直接访问。
 
 ---
 

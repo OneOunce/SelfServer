@@ -126,7 +126,34 @@ window.VideoModule = (function() {
         }, 12000);
     }
 
+    /**
+     * https 主页 + 非本机地址：浏览器会阻止 https 页面嵌入明文 http 的下载器页面
+     * （混合内容），此时 iframe 必然白屏。本机访问不受影响，因为 http://127.0.0.1
+     * 属于浏览器认可的「可信来源」例外，允许被 https 页面嵌入。
+     */
+    function blockedByHttps() {
+        if (location.protocol !== 'https:') return false;
+        const host = location.hostname;
+        return host !== '127.0.0.1' && host !== 'localhost' && host !== '::1' && host !== '[::1]';
+    }
+
+    function showBlockedNotice(port) {
+        clearTimeout(frameWatchdog);
+        el.frame.removeAttribute('src');
+        el.frameWrap.hidden = false;
+        el.guide.hidden = true;
+        el.frameLoading.classList.remove('is-hidden');
+        el.frameLoading.lastElementChild.textContent =
+            '当前是 HTTPS 页面，浏览器禁止嵌入明文下载器界面（混合内容限制）。'
+            + '请点上方「新标签页打开」直接访问 http://'
+            + (location.hostname || '127.0.0.1') + ':' + port + '/';
+    }
+
     function showFrame(port) {
+        if (blockedByHttps()) {
+            showBlockedNotice(port);
+            return;
+        }
         const src = serviceUrl(port);
         if (el.frame.getAttribute('src') !== src) {
             el.frameLoading.classList.remove('is-hidden');
@@ -139,6 +166,10 @@ window.VideoModule = (function() {
 
     /** 强制重新载入内嵌页面（服务重启后 token 会变，旧页面的请求会被拒）。 */
     function reloadFrame(port) {
+        if (blockedByHttps()) {
+            showBlockedNotice(port);
+            return;
+        }
         el.frameLoading.classList.remove('is-hidden');
         el.frameLoading.lastElementChild.textContent = '下载器已重启，正在重新载入…';
         el.frame.setAttribute('src', serviceUrl(port, '?boot=' + lastBoot));

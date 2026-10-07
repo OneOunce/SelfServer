@@ -169,6 +169,18 @@ class VideoDownloaderManager:
         """宿主对外监听的地址（GUI 的「服务地址」）。0.0.0.0 / 空 表示对外开放。"""
         return (self.app.config.get("server", "host", "127.0.0.1") or "").strip()
 
+    def _self_scheme(self) -> str:
+        """宿主是否启用了 HTTPS。
+
+        启用后宿主整个端口都是 TLS，页面来源、回环搬运地址都必须跟着换协议：
+        来源名单仍写 http 会让内嵌页面被 CSP frame-ancestors 与 Origin 校验双双拒绝，
+        回环请求写到 http 会直接连到 TLS 端口上握手失败。
+        """
+        try:
+            return "https" if self.app.config.get_https_enabled() else "http"
+        except Exception:
+            return "http"
+
     def _reachable_hosts(self) -> List[str]:
         """GUI 开放了哪些主机，下载器就允许哪些主机访问。
 
@@ -190,12 +202,13 @@ class VideoDownloaderManager:
 
     def _allowed_origins(self) -> List[str]:
         port = self._self_port()
+        scheme = self._self_scheme()
         origins = []
         for host in self._reachable_hosts():
             # IPv6 字面量在 URL 里必须带方括号，否则拼出的 origin 非法，
             # 浏览器会报「frame-ancestors does not support the source expression」
             literal = f"[{host}]" if ":" in host else host
-            origins.append(f"http://{literal}:{port}")
+            origins.append(f"{scheme}://{literal}:{port}")
         return origins
 
     def _frame_ancestors(self) -> str:
@@ -366,8 +379,13 @@ class VideoDownloaderManager:
             env["SELF_ALLOWED_HOSTS"] = ",".join(self._reachable_hosts())
             env["SELF_ALLOWED_ORIGINS"] = ",".join(self._allowed_origins())
             # 搬运通道：项目目录内的可执行文件不能写用户数据目录，宿主代搬
-            env["SELF_RELAY_URL"] = "http://127.0.0.1:%d/video/api/relay" % self._self_port()
+            scheme = self._self_scheme()
+            env["SELF_RELAY_URL"] = "%s://127.0.0.1:%d/video/api/relay" % (scheme, self._self_port())
             env["SELF_RELAY_TOKEN"] = self._relay_token
+            if scheme == "https":
+                # node 默认不信任自签证书；这条通道的目标固定是 127.0.0.1 回环，
+                # 关闭校验只影响本机进程间的这一次请求。
+                env["NODE_TLS_REJECT_UNAUTHORIZED"] = "0"
             # 本机 %TEMP% 不可写。模块内 JS 改 process.env 太晚：注入到 node 的
             # 安全删除守卫在进程启动时就读走了原始 TEMP，随后所有删除操作都会报
             # SAFE_DELETE_BULK_GUARD_ERROR（EPERM）。因此必须在 spawn 之前注入。

@@ -10,6 +10,7 @@ import re
 import secrets
 import shutil
 import socket
+import ssl
 import threading
 import urllib.parse
 import urllib.request
@@ -2929,4 +2930,24 @@ def create_server(config: Config) -> ThreadingHTTPServer:
         server.server_activate()
     else:
         server = ThreadingHTTPServer((host, port), BoundHandler)
+
+    _enable_https(server, config)
     return server
+
+
+def _enable_https(server: ThreadingHTTPServer, config: Config):
+    """按配置给已绑定的监听 socket 包一层 TLS。
+
+    证书缺失或加载失败时只打印警告并继续用 HTTP，避免配置写错后服务完全起不来。
+    """
+    if not config.get_https_enabled():
+        return
+    cert_path, key_path = config.get_https_paths()
+    try:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        # 自签证书场景下浏览器仍会因不受信任而提示，但协议本身按 TLS 1.2+ 工作即可
+        context.load_cert_chain(str(cert_path), str(key_path))
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        print(f"[https] 已启用 TLS：cert={cert_path} key={key_path}")
+    except Exception as e:
+        print(f"[https] 启用失败，已回退到 HTTP：{e}")

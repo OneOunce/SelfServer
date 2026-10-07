@@ -15,6 +15,10 @@ DEFAULT_CONFIG = {
         "auto_start": "false",
         "auto_open_browser": "false",
         "remember_password": "false",
+        # HTTPS（TLS）。证书/密钥留空时回退到数据目录下的 cert.pem / key.pem。
+        "https_enabled": "false",
+        "https_cert": "",
+        "https_key": "",
     },
     "security": {
         "db_password_b64": "",
@@ -71,6 +75,32 @@ class Config:
         if not self.parser.has_section(section):
             self.parser.add_section(section)
         self.parser.set(section, key, value)
+
+    # --- HTTPS ---
+
+    def get_https_enabled(self) -> bool:
+        return self.get("server", "https_enabled", "false").lower() in ("1", "true", "yes", "on")
+
+    def set_https_enabled(self, value: bool):
+        self.set("server", "https_enabled", "true" if value else "false")
+        self.save()
+
+    def get_https_paths(self):
+        """返回 (证书, 私钥) 的 Path。留空或相对路径都相对数据目录解析。"""
+        cert = self.get("server", "https_cert", "").strip()
+        key = self.get("server", "https_key", "").strip()
+        cert_path = Path(cert) if cert else self.data_dir / "cert.pem"
+        key_path = Path(key) if key else self.data_dir / "key.pem"
+        if not cert_path.is_absolute():
+            cert_path = self.data_dir / cert_path
+        if not key_path.is_absolute():
+            key_path = self.data_dir / key_path
+        return cert_path, key_path
+
+    def set_https_paths(self, cert: str, key: str):
+        self.set("server", "https_cert", cert or "")
+        self.set("server", "https_key", key or "")
+        self.save()
 
     def get_db_password(self) -> str:
         b64 = self.get("security", "db_password_b64", "")

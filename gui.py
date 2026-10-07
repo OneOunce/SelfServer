@@ -56,11 +56,17 @@ def create_startup_shortcut():
         startup = _windows_startup_dir()
         startup.mkdir(parents=True, exist_ok=True)
         target = sys.executable
+        if target.lower().endswith("python.exe"):
+            pythonw = Path(target).with_name("pythonw.exe")
+            if pythonw.exists():
+                target = str(pythonw)
         script = str(Path(__file__).parent / "main.py")
         vbs_path = startup / "SelfServer.vbs"
+        # VBScript escapes an embedded quote by doubling it; the arguments must be
+        # wrapped in "" so the path's own quotes survive into the command line.
         vbs_content = (
             f'Set WshShell = CreateObject("WScript.Shell")\n'
-            f'WshShell.Run "\\"{target}\\" \\"{script}\\"", 0, False\n'
+            f'WshShell.Run """{target}"" ""{script}""", 0, False\n'
         )
         vbs_path.write_text(vbs_content, encoding="utf-8")
     except Exception as e:
@@ -431,6 +437,13 @@ class GUI:
         self.config.set("server", "port", self.port_var.get().strip())
         self.config.save()
 
+    def on_https_changed(self):
+        """HTTPS 开关与证书路径改动后立即落盘。"""
+        self.config.set("server", "https_enabled", str(self.https_var.get()).lower())
+        self.config.set("server", "https_cert", self.cert_var.get().strip())
+        self.config.set("server", "https_key", self.key_var.get().strip())
+        self.config.save()
+
     def on_close_to_tray_changed(self):
         """Persist the close-to-tray preference."""
         self.config.set("gui", "close_to_tray", str(self.close_to_tray_var.get()).lower())
@@ -681,6 +694,26 @@ class GUI:
         port_entry.pack(fill="x", pady=(0, 10))
         port_entry.bind("<FocusOut>", lambda _e: self.on_host_port_changed())
 
+        self.https_var = BooleanVar(value=self.config.get_https_enabled())
+        Checkbutton(
+            frame,
+            text="启用 HTTPS（TLS）",
+            variable=self.https_var,
+            command=self.on_https_changed,
+        ).pack(anchor="w", pady=(6, 0))
+
+        Label(frame, text="证书文件（PEM，留空用数据目录 cert.pem）", anchor="w").pack(fill="x", pady=(6, 3))
+        self.cert_var = StringVar(value=self.config.get("server", "https_cert", ""))
+        cert_entry = Entry(frame, textvariable=self.cert_var)
+        cert_entry.pack(fill="x", pady=(0, 6))
+        cert_entry.bind("<FocusOut>", lambda _e: self.on_https_changed())
+
+        Label(frame, text="私钥文件（PEM，留空用数据目录 key.pem）", anchor="w").pack(fill="x", pady=(0, 3))
+        self.key_var = StringVar(value=self.config.get("server", "https_key", ""))
+        key_entry = Entry(frame, textvariable=self.key_var)
+        key_entry.pack(fill="x", pady=(0, 10))
+        key_entry.bind("<FocusOut>", lambda _e: self.on_https_changed())
+
         Button(frame, text="启动服务", command=self.on_start).pack(fill="x", pady=(10, 0))
 
         if not first_launch:
@@ -717,6 +750,19 @@ class GUI:
             messagebox.showerror("错误", "端口号无效")
             return
 
+        self.on_https_changed()
+        if self.https_var.get():
+            cert_path, key_path = self.config.get_https_paths()
+            missing = [str(p) for p in (cert_path, key_path) if not p.is_file()]
+            if missing:
+                messagebox.showerror(
+                    "错误",
+                    "启用 HTTPS 需要证书与私钥文件，以下文件不存在：\n\n"
+                    + "\n".join(missing)
+                    + "\n\n可参考 README 用 openssl 生成自签证书，或取消勾选「启用 HTTPS」。",
+                )
+                return
+
         self.config.set("server", "host", _parse_ip_choice(self.host_var.get().strip()))
         self.config.set("server", "port", str(port))
         self.config.set("server", "auto_start", str(self.auto_start_var.get()).lower())
@@ -744,7 +790,8 @@ class GUI:
             self.root.after(500, self.minimize_to_tray)
 
         if self.auto_open_var.get():
-            url = f"http://127.0.0.1:{port}/"
+            scheme = "https" if self.https_var.get() else "http"
+            url = f"{scheme}://127.0.0.1:{port}/"
             self.root.after(800, lambda: webbrowser.open(url))
 
     def on_reset_data(self):
@@ -792,7 +839,8 @@ class GUI:
         display_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
         # IPv6 addresses must be enclosed in brackets in URLs.
         url_host = f"[{display_host}]" if ":" in display_host else display_host
-        self.url = f"http://{url_host}:{port}/"
+        scheme = "https" if self.config.get_https_enabled() else "http"
+        self.url = f"{scheme}://{url_host}:{port}/"
 
         Label(frame, text="服务运行中", fg="green").pack(pady=(0, 10))
         Label(frame, text=f"地址：{self.url}").pack()
