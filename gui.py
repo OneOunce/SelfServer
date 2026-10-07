@@ -25,6 +25,7 @@ class ServerThread(threading.Thread):
         self.config = config
         self.server = None
         self.running = False
+        self.error: Optional[BaseException] = None
 
     def run(self):
         try:
@@ -33,7 +34,13 @@ class ServerThread(threading.Thread):
             self.server.serve_forever()
         except Exception as e:
             self.running = False
-            print(f"Server error: {e}")
+            self.error = e
+            # pythonw 启动时没有控制台，print 可能直接不可写；
+            # 真正的错误由 GUI 弹窗展示（见 _check_server_started）
+            try:
+                print(f"Server error: {e}")
+            except Exception:
+                pass
 
     def stop(self):
         if self.server:
@@ -343,6 +350,22 @@ def _format_ip_choice(ip: str) -> str:
 
 def _parse_ip_choice(display_value: str) -> str:
     return display_value.split()[0] if display_value else "127.0.0.1"
+
+
+def _port_in_use(host: str, port: int) -> bool:
+    """探测端口是否已在监听。
+
+    用于提示「可能已有一个实例在运行」：旧的 GUI 最小化到托盘时并不会退出，
+    服务也还在跑，此时再启动一个新实例很容易出现两个进程抢同一个端口。
+    """
+    probe_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    if probe_host.startswith("["):
+        probe_host = probe_host.strip("[]")
+    try:
+        with socket.create_connection((probe_host, port), timeout=0.4):
+            return True
+    except OSError:
+        return False
 
 
 class GUI:
@@ -859,6 +882,19 @@ class GUI:
             messagebox.showerror("错误", "端口号无效")
             return
 
+        host = _parse_ip_choice(self.host_var.get().strip())
+        if _port_in_use(host, port):
+            ok = messagebox.askyesno(
+                "端口已被占用",
+                f"{host}:{port} 已在监听，可能已经有一个 SelfServer 实例在运行。\n\n"
+                "注意：旧窗口勾了「关闭时到托盘」时并没有退出，服务仍在后台运行；\n"
+                "两个实例抢同一个端口时，浏览器可能连到旧实例\n"
+                "（表现就是「明明开了 HTTPS 却报 SSL 错误」）。\n\n"
+                "建议先在托盘图标上右键退出旧实例。\n\n仍要继续启动吗？",
+            )
+            if not ok:
+                return
+
         # 界面上还没失焦的路径改动也一并落盘，避免「改了但没生效」
         if hasattr(self, "db_file_var"):
             text = self.db_file_var.get().strip()
@@ -908,6 +944,7 @@ class GUI:
 
         self.start_server(password)
         self.build_running_window()
+        self.root.after(800, self._check_server_started)
 
         if self.auto_hide_to_tray_var.get():
             self.root.after(500, self.minimize_to_tray)
@@ -916,6 +953,22 @@ class GUI:
             scheme = "https" if self.https_var.get() else "http"
             url = f"{scheme}://127.0.0.1:{port}/"
             self.root.after(800, lambda: webbrowser.open(url))
+
+    def _check_server_started(self):
+        """启动后确认服务真的起来了。
+
+        pythonw 没有控制台，启动失败（端口被占、证书不可用等）原本是完全静默的，
+        界面还会显示「服务运行中」。这里改为弹窗提示并退回启动界面。
+        """
+        thread = self.server_thread
+        if thread is None or thread.running or thread.error is None:
+            return
+        messagebox.showerror(
+            "服务启动失败",
+            f"{thread.error}\n\n常见原因：端口已被占用、HTTPS 证书不可用、数据目录或数据库文件不可写。",
+        )
+        self.server_thread = None
+        self.build_start_window()
 
     def on_reset_data(self):
         ok = messagebox.askokcancel(

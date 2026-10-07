@@ -2899,6 +2899,17 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(200 if ok else 400, {"success": ok, "cleanup": cleanup_info})
 
 
+class _BoundServer(ThreadingHTTPServer):
+    """监听用的 server 基类：在 Windows 上禁止重复绑定同一端口。
+
+    Windows 的 SO_REUSEADDR 语义是「允许其它进程抢占同一端口地址」，于是两个实例
+    会静默地同时监听：连接被先绑定的那个接走——旧实例若是 HTTP、新实例已启用 HTTPS，
+    用户只会看到 ERR_SSL_PROTOCOL_ERROR，极难排查。Linux 上 SO_REUSEADDR 只影响
+    TIME_WAIT 期间的快速重绑，保留默认行为即可（关闭它会让重启服务容易撞 TIME_WAIT）。
+    """
+    allow_reuse_address = os.name != "nt"
+
+
 def create_server(config: Config) -> ThreadingHTTPServer:
     app = AppContext(config)
     host = config.get("server", "host", "127.0.0.1")
@@ -2916,7 +2927,7 @@ def create_server(config: Config) -> ThreadingHTTPServer:
     if is_ipv6 or is_dual_stack:
         bind_host = "::" if is_dual_stack else host
 
-        class IPv6Server(ThreadingHTTPServer):
+        class IPv6Server(_BoundServer):
             address_family = socket.AF_INET6
 
         server = IPv6Server((bind_host, port), BoundHandler, bind_and_activate=False)
@@ -2929,10 +2940,22 @@ def create_server(config: Config) -> ThreadingHTTPServer:
         server.server_bind()
         server.server_activate()
     else:
-        server = ThreadingHTTPServer((host, port), BoundHandler)
+        server = _BoundServer((host, port), BoundHandler)
 
     _enable_https(server, config)
     return server
+
+
+def _log(message: str):
+    """安全输出。
+
+    服务常由 pythonw 启动（GUI 子系统、没有控制台），此时 stdout 可能不可写，
+    直接 print 会抛异常。日志失败绝不能影响服务本身。
+    """
+    try:
+        print(message)
+    except Exception:
+        pass
 
 
 def _enable_https(server: ThreadingHTTPServer, config: Config):
@@ -2945,9 +2968,8 @@ def _enable_https(server: ThreadingHTTPServer, config: Config):
     cert_path, key_path = config.get_https_paths()
     try:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        # 自签证书场景下浏览器仍会因不受信任而提示，但协议本身按 TLS 1.2+ 工作即可
         context.load_cert_chain(str(cert_path), str(key_path))
         server.socket = context.wrap_socket(server.socket, server_side=True)
-        print(f"[https] 已启用 TLS：cert={cert_path} key={key_path}")
+        _log(f"[https] 已启用 TLS：cert={cert_path} key={key_path}")
     except Exception as e:
-        print(f"[https] 启用失败，已回退到 HTTP：{e}")
+        _log(f"[https] 启用失败，已回退到 HTTP：{e}")
