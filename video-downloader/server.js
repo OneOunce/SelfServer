@@ -825,14 +825,7 @@ function mixPrefix(job) {
 
 async function prepareDouyinMix(job) {
   job.mixPrepared = true;
-  let id = extractDouyinVideoId(job.url);
-  if (!id) {
-    try {
-      const resolved = await fetchText(job.url);
-      id = extractDouyinVideoId(resolved.url)
-        || String(resolved.text.match(/"(?:aweme_id|itemId)"\s*:\s*"(\d{15,25})"/i)?.[1] || '');
-    } catch { id = ''; }
-  }
+  const id = await resolveDouyinId(job.url);
   if (!id) { job.mixNote = '合集枚举失败：没能从链接里识别出视频编号'; return; }
   job.phase = '枚举合集剧集';
   try {
@@ -856,6 +849,68 @@ async function prepareDouyinMix(job) {
     job.mixNote = `合集枚举失败：${error.message}`.slice(0, 120);
     job.err = '';
   }
+}
+
+// 从任意抖音链接（含短链）解析出视频编号；解析器与嗅探都用它
+async function resolveDouyinId(url) {
+  const direct = extractDouyinVideoId(url);
+  if (direct) return direct;
+  try {
+    const resolved = await fetchText(url);
+    return extractDouyinVideoId(resolved.url)
+      || String(resolved.text.match(/"(?:aweme_id|itemId)"\s*:\s*"(\d{15,25})"/i)?.[1] || '');
+  } catch { return ''; }
+}
+
+// ── 合集嗅探 ──
+// 「嗅探合集」是先看后下的入口：起一次枚举，把剧集列表挂在 sniffs 里让页面轮询，
+// 用户勾完再调 /api/mix-download 逐集建任务。和下载任务分开存，不占并发名额。
+const sniffs = new Map();
+
+function publicSniff(record) {
+  return {
+    id: record.id, status: record.status, phase: record.phase, err: record.err, note: record.note,
+    mixId: record.mixId, total: record.total, current: record.current, episodes: record.episodes,
+  };
+}
+
+function sniffMix(url) {
+  const id = crypto.randomBytes(5).toString('hex');
+  const record = {
+    id, url, status: 'running', phase: '识别抖音视频编号', err: '', note: '',
+    mixId: '', total: 0, current: 0, episodes: [], t: Date.now(),
+  };
+  sniffs.set(id, record);
+  // 只留最近的记录，避免长期运行把内存堆起来
+  if (sniffs.size > 30) {
+    [...sniffs.values()].sort((a, b) => a.t - b.t).slice(0, sniffs.size - 20).forEach((old) => sniffs.delete(old.id));
+  }
+  (async () => {
+    try {
+      const videoId = await resolveDouyinId(url);
+      if (!videoId) throw new Error('没能从链接里识别出抖音视频编号');
+      record.phase = '枚举合集剧集';
+      const mix = await getDouyinMixInfo(videoId, (message) => { record.phase = `枚举合集剧集 · ${message}`; });
+      if (!mix.mixId || !mix.episodes.length) {
+        record.status = 'done'; record.phase = '完成'; record.note = '该视频不属于合集';
+        return;
+      }
+      record.mixId = mix.mixId;
+      record.total = mix.total;
+      record.current = mix.current;
+      record.episodes = mix.episodes.map((item) => ({
+        episode: item.episode,
+        title: item.title,
+        url: `https://www.douyin.com/video/${item.id}`,
+      }));
+      record.status = 'done'; record.phase = '完成';
+    } catch (error) {
+      record.status = 'error';
+      record.phase = '失败';
+      record.err = (error && error.message) || '合集枚举失败';
+    }
+  })();
+  return record;
 }
 
 async function runDouyinVisitorChain(job) {
@@ -905,12 +960,7 @@ function runDouyinViaBrowserWithReason(job, cause) {
 }
 
 async function runDouyinViaBrowser(job) {
-  let id = extractDouyinVideoId(job.url);
-  if (!id) {
-    const resolved = await fetchText(job.url);
-    id = extractDouyinVideoId(resolved.url)
-      || String(resolved.text.match(/"(?:aweme_id|itemId)"\s*:\s*"(\d{15,25})"/i)?.[1] || '');
-  }
+  const id = await resolveDouyinId(job.url);
   if (!id) throw new Error('没有从抖音链接中识别出视频编号');
   job.phase = '启动临时浏览器获取播放地址';
   const info = await getDouyinMediaInfo(id);
@@ -1662,6 +1712,23 @@ button:disabled{opacity:.45;cursor:default;transform:none}
 .mixopt{display:flex;align-items:center;gap:7px;margin:12px 2px 0;color:var(--tx2);font-size:12px;cursor:pointer;user-select:none;-webkit-user-select:none}
 .mixopt input{width:auto;margin:0;flex:none;accent-color:var(--blue)}
 .mixnote{margin:8px 2px 0;color:var(--tx2);font-size:11px;line-height:1.5}
+.mixbar{display:flex;align-items:center;gap:10px;margin:12px 2px 0}
+.mixbar button{flex:none;padding:5px 11px;font-size:12px;border-radius:999px}
+.sniffcard{background:var(--surface);border:1px solid var(--line);border-radius:17px;padding:14px 16px;margin-top:14px}
+.sniffhead{display:flex;align-items:center;gap:8px;flex-wrap:wrap;color:var(--tx2);font-size:12px}
+.sniffhead b{color:var(--tx);font-weight:600}
+.sniffhead button{padding:4px 10px;font-size:11px;border-radius:999px}
+.sniffhead .spacer{flex:1}
+.snifflist{margin-top:10px;max-height:290px;overflow:auto;display:flex;flex-direction:column;gap:1px}
+.sniffrow{display:flex;align-items:center;gap:8px;padding:4px 2px;border-radius:9px;font-size:12px;color:var(--tx2);cursor:pointer;user-select:none;-webkit-user-select:none}
+.sniffrow:hover{background:rgba(127,127,127,.1)}
+.sniffrow input{width:auto;margin:0;flex:none;accent-color:var(--blue)}
+.sniffrow .ep{flex:none;color:var(--tx3);font-variant-numeric:tabular-nums}
+.sniffrow .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--tx)}
+.sniffrow a{flex:none;color:var(--blue);text-decoration:none}
+.sniffrow a:hover{text-decoration:underline}
+.sniffmsg{margin-top:9px;font-size:11px;color:var(--tx2);line-height:1.5}
+#sniffPanel:empty{display:none}
 .dirrow{display:flex;align-items:center;gap:14px;margin-top:22px;padding-top:20px;border-top:1px solid var(--line)}
 .location{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px}
 .location .eyebrow{color:var(--tx3);font-size:11px}
@@ -1709,7 +1776,10 @@ button:disabled{opacity:.45;cursor:default;transform:none}
     <input id="url" type="text" placeholder="粘贴抖音、小红书、B站、YouTube 等视频链接" autocomplete="off" autofocus>
     <button id="go" class="primary">开始下载</button>
   </div>
-  <label class="mixopt" title="仅对抖音合集有效：贴其中任意一集，其余剧集会自动排队下载"><input type="checkbox" id="mixAll"> 下载整个合集（抖音：把同一合集的其它剧集一起排队）</label>
+  <div class="mixbar">
+    <label class="mixopt" title="仅对抖音合集有效：贴其中任意一集，其余剧集会自动排队下载"><input type="checkbox" id="mixAll"> 下载整个合集（抖音）</label>
+    <button id="sniff" type="button" title="先列出合集里的每一集，勾选后再下载（仅抖音）">嗅探合集</button>
+  </div>
   <div class="formerr" id="formErr"></div>
   <p style="color:var(--tx3);font-size:11px;line-height:1.6;margin-top:12px">文件只保存在你的电脑里，不会上传到我的服务器。不同网站能下载的内容和清晰度可能不同。</p>
   <div class="dirrow">
@@ -1721,6 +1791,7 @@ button:disabled{opacity:.45;cursor:default;transform:none}
     -->
   </div>
 </main>
+<div id="sniffPanel"></div>
 <div class="jobs-head"><span>下载记录</span><button id="clearHistory" type="button">清空记录（不会删视频）</button></div>
 <div id="jobs"></div>
 <div class="foot" id="foot"></div>
@@ -1747,7 +1818,30 @@ function render(list){$('#clearHistory').disabled=list.some(j=>j.status==='runni
 $('#jobs').querySelectorAll('[data-retry-job]').forEach(a=>a.addEventListener('click',async e=>{e.preventDefault();if(a.dataset.busy)return;a.dataset.busy='1';a.textContent='正在重试…';try{await api('/api/retry',{id:a.dataset.retryJob});tick();}catch(error){const field=$('#formErr');field.textContent=error.message;field.classList.add('show');a.textContent='重试';delete a.dataset.busy;}}));}
 $('#clearHistory').onclick=async()=>{const btn=$('#clearHistory');if(btn.disabled)return;btn.disabled=true;btn.textContent='正在清空…';try{await api('/api/clear-history',{});await tick();}catch(error){const field=$('#formErr');field.textContent=error.message||'清空记录失败';field.classList.add('show');}finally{btn.textContent='清空记录（不会删视频）';}};
 async function refreshDir(){try{const c=await api('/api/config');if(c&&c.dir)$('#dir').textContent=c.dir;}catch{}}
-async function tick(){const l=await api('/api/jobs');render(l);if(document.visibilityState==='visible')refreshDir();if(l.some(j=>j.status==='running'||j.status==='queued'))setTimeout(tick,800);else setTimeout(tick,3000);}
+/* 合集嗅探：先列出合集里的每一集，勾选后再下载 */
+const sniffSel=new Map();      // sniffId -> Set(集号)，跨轮询保留勾选状态
+const sniffMsgs=new Map();     // sniffId -> 面板提示文案
+const hiddenSniffs=new Set();  // 用户点过「关闭」的记录
+function selOf(id){if(!sniffSel.has(id))sniffSel.set(id,new Set());return sniffSel.get(id);}
+function renderSniffs(list){
+  const box=$('#sniffPanel'),shown=list.filter(s=>!hiddenSniffs.has(s.id));
+  if(!shown.length){box.innerHTML='';return;}
+  box.innerHTML=shown.map(s=>{
+    const sel=selOf(s.id);
+    const head=s.status==='running'?esc(s.phase||'枚举中…'):s.status==='error'?'<span class="st-err">嗅探失败</span>':'合集 '+esc(s.mixId||'')+' · 共 <b>'+s.total+'</b> 集'+(s.current?'（你贴的是第 '+s.current+' 集）':'');
+    const actions=s.status==='done'&&s.episodes.length?'<button type="button" data-sniff-all="'+esc(s.id)+'">'+(sel.size===s.episodes.length?'取消全选':'全选')+'</button><button type="button" data-sniff-go="'+esc(s.id)+'">下载所选（'+sel.size+'）</button>':'';
+    const msg=sniffMsgs.get(s.id)?'<div class="sniffmsg">'+esc(sniffMsgs.get(s.id))+'</div>':'';
+    const detail=s.status==='error'?'<div class="err">'+esc(s.err||'嗅探失败')+'</div>':(s.note?'<div class="sniffmsg">'+esc(s.note)+'</div>':'');
+    const rows=s.episodes.map(ep=>'<label class="sniffrow"><input type="checkbox" data-sniff="'+esc(s.id)+'" data-ep="'+ep.episode+'"'+(sel.has(ep.episode)?' checked':'')+'><span class="ep">第'+String(ep.episode).padStart(2,'0')+'集</span><span class="nm">'+esc(ep.title)+'</span><a href="'+esc(ep.url)+'" target="_blank" rel="noreferrer noopener">打开</a></label>').join('');
+    return '<div class="sniffcard"><div class="sniffhead">'+head+'<span class="spacer"></span>'+actions+'<button type="button" data-sniff-close="'+esc(s.id)+'">关闭</button></div>'+msg+detail+(rows?'<div class="snifflist">'+rows+'</div>':'')+'</div>';
+  }).join('');
+  box.querySelectorAll('input[data-sniff]').forEach(cb=>{cb.onchange=()=>{const set=selOf(cb.dataset.sniff),ep=Number(cb.dataset.ep);if(cb.checked)set.add(ep);else set.delete(ep);const go=box.querySelector('[data-sniff-go="'+cb.dataset.sniff+'"]');if(go)go.textContent='下载所选（'+set.size+'）';const all=box.querySelector('[data-sniff-all="'+cb.dataset.sniff+'"]'),s=shown.find(x=>x.id===cb.dataset.sniff);if(all&&s)all.textContent=set.size===s.episodes.length?'取消全选':'全选';};});
+  box.querySelectorAll('[data-sniff-all]').forEach(btn=>{btn.onclick=()=>{const s=shown.find(x=>x.id===btn.dataset.sniffAll);if(!s)return;const set=selOf(s.id);if(set.size===s.episodes.length)set.clear();else s.episodes.forEach(e=>set.add(e.episode));renderSniffs(list);};});
+  box.querySelectorAll('[data-sniff-go]').forEach(btn=>{btn.onclick=async()=>{const id=btn.dataset.sniffGo,set=selOf(id);if(!set.size){sniffMsgs.set(id,'请先勾选要下载的剧集');renderSniffs(list);return;}btn.disabled=true;btn.textContent='正在加入队列…';try{const r=await api('/api/mix-download',{id,episodes:[...set]});sniffMsgs.set(id,'已加入下载队列 '+r.queued+' 集'+(r.skipped?'（另有 '+r.skipped+' 集已在队列里）':''));}catch(e){sniffMsgs.set(id,e.message||'加入队列失败');}renderSniffs(list);tick();};});
+  box.querySelectorAll('[data-sniff-close]').forEach(btn=>{btn.onclick=()=>{hiddenSniffs.add(btn.dataset.sniffClose);renderSniffs(list);};});
+}
+$('#sniff').onclick=async()=>{const input=$('#url'),err=$('#formErr'),btn=$('#sniff'),u=input.value.trim();if(!u){err.textContent='先把合集里任意一集的链接贴在上面的输入框里';err.classList.add('show');return;}err.classList.remove('show');err.textContent='';btn.disabled=true;btn.textContent='嗅探中…';try{const r=await api('/api/mix-sniff',{url:u});sniffMsgs.set(r.id,'已开始枚举（约 20 秒～2 分钟），完成后在下面勾选');tick();}catch(e){err.textContent=e.message||'嗅探失败';err.classList.add('show');}finally{btn.disabled=false;btn.textContent='嗅探合集';}};
+async function tick(){const l=await api('/api/jobs');render(l);let sn=[];try{sn=await api('/api/mix-sniffs');renderSniffs(sn);}catch{}if(document.visibilityState==='visible')refreshDir();if(l.some(j=>j.status==='running'||j.status==='queued')||sn.some(s=>s.status==='running'))setTimeout(tick,800);else setTimeout(tick,3000);}
 $('#go').onclick=async()=>{const input=$('#url'),btn=$('#go'),err=$('#formErr'),u=input.value.trim();if(!u)return;err.classList.remove('show');err.textContent='';btn.disabled=true;btn.textContent='正在添加…';try{await api('/api/download',{url:u,mix:$('#mixAll').checked});input.value='';tick();}catch(e){err.textContent=e.message||'下载任务创建失败';err.classList.add('show');}finally{btn.disabled=false;btn.textContent='开始下载';}};
 $('#url').addEventListener('keydown',e=>{if(e.key==='Enter')$('#go').click();});
 /* 「更改」「打开文件夹」按钮已停用，对应事件一并注释（元素不在 DOM 里，
@@ -1940,6 +2034,7 @@ const server = http.createServer(async (req, res) => {
     yangshipin: true,
   });
   if (req.method === 'GET' && req.url === '/api/jobs') return json(res, [...jobs.values()].sort((a, b) => b.t - a.t).slice(0, 30).map(publicJob));
+  if (req.method === 'GET' && req.url === '/api/mix-sniffs') return json(res, [...sniffs.values()].sort((a, b) => b.t - a.t).slice(0, 10).map(publicSniff));
   if (req.method !== 'POST') return json(res, { err: 'bad' }, 404);
   // 跨站防护靠「Origin 白名单 + 每进程 token」：token 只存在于本工具自己的页面里，
   // 外部站点既拿不到也无法跨源读取，因此不能再要求 Sec-Fetch-Site 为 same-origin
@@ -2043,6 +2138,43 @@ const server = http.createServer(async (req, res) => {
     if (IS_WIN) revealInExplorer(target, showDir);
     else { showDir ? spawnSync('open', [target]) : spawnSync('open', ['-R', target]); }
     return json(res, { ok: 1 });
+  }
+  if (req.url === '/api/mix-sniff') {
+    // 嗅探只起一个后台枚举（20 秒~2 分钟），结果靠 GET /api/mix-sniffs 轮询；
+    // server.requestTimeout 只有 15 秒，所以这里绝不能让请求一直挂着。
+    if (typeof b.url !== 'string' || b.url.length > 16384) return json(res, { err: '请提供有效长度的视频链接文本' }, 400);
+    let url = extractUrl(b.url);
+    if (!url) return json(res, { err: '没有识别到 http/https 视频链接' }, 400);
+    try { const u = new URL(url); if (!/^https?:$/.test(u.protocol) || u.username || u.password) throw new Error(); }
+    catch { return json(res, { err: '链接格式不正确' }, 400); }
+    if (!JS_NODE || !fs.existsSync(DOUYIN_MIX_RESOLVER)) {
+      return json(res, { err: '缺少临时浏览器组件（node / 解析脚本），无法枚举合集' }, 503);
+    }
+    reloadConf();
+    return json(res, { id: sniffMix(url).id });
+  }
+  if (req.url === '/api/mix-download') {
+    const record = typeof b.id === 'string' ? sniffs.get(b.id) : null;
+    if (!record) return json(res, { err: '没有找到这次嗅探记录，请重新嗅探' }, 400);
+    if (record.status !== 'done') return json(res, { err: '合集还没枚举完成' }, 400);
+    const wanted = Array.isArray(b.episodes)
+      ? b.episodes.map((value) => Number(value)).filter((value) => Number.isInteger(value) && value > 0)
+      : [];
+    if (!wanted.length) return json(res, { err: '请先勾选要下载的剧集' }, 400);
+    reloadConf();
+    let queued = 0;
+    let skipped = 0;
+    for (const item of record.episodes) {
+      if (!wanted.includes(item.episode)) continue;
+      let active = false;
+      for (const other of jobs.values()) if (other.url === item.url && isActive(other)) { active = true; break; }
+      if (active) { skipped += 1; continue; }   // 同一集正在下载/已在队列里就不再排一次
+      newJob(item.url, conf.dir, { mixIndex: item.episode, mixTotal: record.total });
+      queued += 1;
+    }
+    if (!queued && skipped) return json(res, { queued: 0, skipped, note: '勾选的剧集都已在下载队列里' });
+    if (!queued) return json(res, { err: '勾选的剧集与合集列表不匹配，请重新嗅探' }, 400);
+    return json(res, { queued, skipped });
   }
   json(res, { err: 'bad' }, 404);
   } catch (error) { json(res, { err: error.statusCode ? error.message : '操作失败，请检查保存目录或重新启动工具' }, error.statusCode || 500); }
