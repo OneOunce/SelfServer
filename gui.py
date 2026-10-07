@@ -442,9 +442,17 @@ class GUI:
     def _save_window_state(self):
         """Persist the current window geometry and maximized state.
 
-        最大化时只记状态、不覆盖 geometry：此时 Tk 报告的是屏幕尺寸，
-        存下来会让下次「还原」得到错误的大小。
+        - 最大化时只记状态、不覆盖 geometry：此时 Tk 报告的是屏幕尺寸，
+          存下来会让下次「还原」得到错误的大小。
+        - 窗口在托盘（withdrawn）或最小化（iconic）时读不到真实状态：Tk 会报告
+          「非最大化」以及屏幕尺寸的 geometry。此时直接跳过，保留上一次的记录——
+          否则「最大化 → 关闭到托盘 → 从托盘退出」会把最大化误记成普通窗口。
         """
+        try:
+            if self.root.wm_state() in ("withdrawn", "iconic"):
+                return
+        except Exception:
+            pass
         maximized = self._is_maximized()
         state = "true" if maximized else "false"
         geometry = "" if maximized else (self.root.geometry() or "")
@@ -572,8 +580,13 @@ class GUI:
         self.root.lift()
 
     def exit_from_tray(self):
-        """Exit the application from the tray menu."""
-        self.restore_from_tray()
+        """Exit the application from the tray menu.
+
+        这里刻意不先 restore_from_tray()：Windows 上 deiconify 不会恢复最大化，
+        窗口会先变成普通尺寸，而退出路径又会保存一次状态，等于把「最大化」记成普通窗口
+        （托盘里同样读不到真实状态）。窗口状态已在 minimize_to_tray() 时记录，
+        托盘图标由 exit_application() 负责移除，直接退出即可，顺带避免退出时窗口闪现。
+        """
         self.exit_application()
 
     def _poll_tray_queue(self):
