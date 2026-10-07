@@ -717,6 +717,44 @@ class VideoDownloaderManager:
         finally:
             kernel32.CloseHandle(handle)
 
+    @staticmethod
+    def _file_sha256(path: str) -> str:
+        """文件 sha256（小块流式读，node.exe 有几十 MB）；读不到返回空串。"""
+        try:
+            digest = hashlib.sha256()
+            with open(path, "rb") as fh:
+                for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            return digest.hexdigest()
+        except OSError:
+            return ""
+
+    def _bundled_node_sha256(self) -> str:
+        """dependencies.windows.json 里记录的模块自带 node 指纹。"""
+        try:
+            data = json.loads((self.module_dir / "dependencies.windows.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return ""
+        try:
+            return str(data["node"]["executableSha256"] or "").lower()
+        except (KeyError, TypeError):
+            return ""
+
+    def _is_own_runtime(self, image: str) -> bool:
+        """进程的 exe 是否就是我们那颗 node。
+
+        宿主启动服务用的是「模块内 bin\\node.exe 复制到项目外」的同一份二进制
+        （%LOCALAPPDATA%\\SelfServer\\runtime\\node.exe，见 resolver_node），所以这里
+        比哈希而不是比路径：换位置不算别的程序，换成别的东西仍然拒绝。
+        """
+        if not image:
+            return True                      # 读不到路径就不拦，前面还有 app/实例指纹/pid 三重核对
+        bundled = self._node_executable()
+        if bundled and os.path.normcase(image) == os.path.normcase(bundled):
+            return True
+        expected = self._bundled_node_sha256()
+        return bool(expected) and self._file_sha256(image) == expected
+
     def _has_running_jobs(self, port: int) -> bool:
         """该实例是否还有运行中的下载任务。"""
         conn = None
@@ -745,7 +783,7 @@ class VideoDownloaderManager:
         三重核对，任一不通过就拒绝，避免误杀其它进程：
         1. 端口探测已确认 app 标识属于本模块；
         2. 实例指纹等于本模块目录的指纹（排除同模块的其它副本）；
-        3. 监听该端口的 pid 与实例自报一致，且进程可执行文件是本模块自带的 node。
+        3. 监听该端口的 pid 与实例自报一致，且进程可执行文件就是我们那颗 node（按哈希认，不按路径）。
         """
         if str(info.get("instance") or "") != self.instance_id():
             return "端口 %d 上的实例属于别的模块目录，请用对应目录的 停止视频下载器-Windows.bat 停止" % port
@@ -754,10 +792,9 @@ class VideoDownloaderManager:
             return "找不到监听端口 %d 的进程，无法确认归属，请用任务管理器结束" % port
         if int(info.get("pid") or 0) != pid:
             return "端口 %d 的实际进程与实例自报不一致，已拒绝停止" % port
-        node = self._node_executable()
         image = self._process_image(pid)
-        if image and node and os.path.normcase(image) != os.path.normcase(node):
-            return "端口 %d 的进程不是本模块自带的运行时（%s），已拒绝停止" % (port, image)
+        if not self._is_own_runtime(image):
+            return "端口 %d 的进程不是本模块的运行时（%s），已拒绝停止" % (port, image or "未知")
         return ""
 
     @staticmethod

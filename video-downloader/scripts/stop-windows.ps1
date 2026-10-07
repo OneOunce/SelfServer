@@ -4,6 +4,33 @@ $ErrorActionPreference = 'Stop'
 $Root = [IO.Path]::GetFullPath((Split-Path $PSScriptRoot -Parent))
 $Node = Join-Path $Root 'bin\node.exe'
 $ServerFile = Join-Path $Root 'server.js'
+
+function Get-Sha256($Path) {
+    # 流式读：node.exe 有几十 MB，一次性 ReadAllBytes 会额外吃掉同样多的内存
+    $h = [Security.Cryptography.SHA256]::Create()
+    $stream = $null
+    try {
+        $stream = [IO.File]::OpenRead($Path)
+        $buffer = New-Object byte[] 1048576
+        while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) { $h.TransformBlock($buffer, 0, $read, $null, 0) | Out-Null }
+        $h.TransformFinalBlock([byte[]]::new(0), 0, 0) | Out-Null
+        return ([BitConverter]::ToString($h.Hash)).Replace('-', '').ToLowerInvariant()
+    } catch {
+        return ''
+    } finally {
+        if ($stream) { $stream.Dispose() }
+        $h.Dispose()
+    }
+}
+
+# 宿主可能用「模块内 bin\node.exe 的副本」启动（项目外的同一份二进制，浏览器类解析器需要），
+# 因此这里按 dependencies.windows.json 里的哈希认进程，不按路径认：换个位置仍然是我们那颗
+# node，换成别的东西照样拒绝。
+$NodeSha = ''
+try {
+    $deps = Get-Content -LiteralPath (Join-Path $Root 'dependencies.windows.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    $NodeSha = ([string]$deps.node.executableSha256).ToLowerInvariant()
+} catch { $NodeSha = '' }
 $sha = [Security.Cryptography.SHA256]::Create()
 try {
     $identity = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Root.ToLowerInvariant())))).Replace('-', '').ToLowerInvariant().Substring(0, 12)
@@ -28,7 +55,13 @@ try {
         # 命令行里只有相对路径且不带引号，所以除绝对路径外也要接受裸 server.js。
         $cmd = if ($ownProcess) { [string]$ownProcess.CommandLine } else { '' }
         $cmdOk = $cmd.Contains($ServerFile) -or ($cmd -match '(?i)(^|[\s"])(server\.js)("|\s|$)')
-        if (-not $ownProcess -or $ownProcess.ExecutablePath -ne $Node -or -not $cmdOk) {
+        $image = if ($ownProcess) { [string]$ownProcess.ExecutablePath } else { '' }
+        $imageOk = $false
+        if ($image) {
+            if ($Node -and $image -eq $Node) { $imageOk = $true }
+            elseif ($NodeSha) { $imageOk = ((Get-Sha256 $image) -eq $NodeSha) }
+        }
+        if (-not $ownProcess -or -not $imageOk -or -not $cmdOk) {
             throw '进程与本目录不匹配，已拒绝停止。'
         }
         Stop-Process -Id $ownProcess.ProcessId -ErrorAction Stop
