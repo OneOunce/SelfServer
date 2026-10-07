@@ -438,11 +438,45 @@ class GUI:
         self.config.save()
 
     def on_https_changed(self):
-        """HTTPS 开关与证书路径改动后立即落盘。"""
+        """HTTPS 开关与证书路径改动后立即落盘（路径统一存绝对路径）。"""
         self.config.set("server", "https_enabled", str(self.https_var.get()).lower())
-        self.config.set("server", "https_cert", self.cert_var.get().strip())
-        self.config.set("server", "https_key", self.key_var.get().strip())
+        self.config.set("server", "https_cert", self._absolute_path(self.cert_var.get()))
+        self.config.set("server", "https_key", self._absolute_path(self.key_var.get()))
         self.config.save()
+
+    def _absolute_path(self, value: str) -> str:
+        """规范成绝对路径；相对路径按数据目录解析（与 Config.get_https_paths 的规则一致）。"""
+        text = (value or "").strip()
+        if not text:
+            return ""
+        path = Path(text)
+        if not path.is_absolute():
+            path = self.config.data_dir / path
+        return os.path.normpath(str(path))
+
+    def _build_file_row(self, parent, var, dialog_title):
+        """路径输入框 + 「选择…」按钮（与数据目录那一行同风格）。"""
+        row = Frame(parent)
+        entry = Entry(row, textvariable=var)
+        entry.pack(side="left", fill="x", expand=True)
+        entry.bind("<FocusOut>", lambda _e: self.on_https_changed())
+        Button(
+            row,
+            text="选择…",
+            width=8,
+            command=lambda: self.pick_file_for(var, dialog_title),
+        ).pack(side="right", padx=(8, 0))
+        return row
+
+    def pick_file_for(self, var, dialog_title):
+        """用文件对话框选证书/私钥，选中后立即写入配置。"""
+        path = filedialog.askopenfilename(
+            title=dialog_title,
+            filetypes=[("PEM 证书/私钥", "*.pem *.crt *.cer *.key"), ("所有文件", "*.*")],
+        )
+        if path:
+            var.set(self._absolute_path(path))
+            self.on_https_changed()
 
     def on_close_to_tray_changed(self):
         """Persist the close-to-tray preference."""
@@ -702,17 +736,15 @@ class GUI:
             command=self.on_https_changed,
         ).pack(anchor="w", pady=(6, 0))
 
-        Label(frame, text="证书文件（PEM，留空用数据目录 cert.pem）", anchor="w").pack(fill="x", pady=(6, 3))
-        self.cert_var = StringVar(value=self.config.get("server", "https_cert", ""))
-        cert_entry = Entry(frame, textvariable=self.cert_var)
-        cert_entry.pack(fill="x", pady=(0, 6))
-        cert_entry.bind("<FocusOut>", lambda _e: self.on_https_changed())
+        # 输入框显示配置解析后的绝对路径（留空时即数据目录下的 cert.pem / key.pem）
+        cert_default, key_default = self.config.get_https_paths()
+        Label(frame, text="证书文件（PEM，清空则用数据目录 cert.pem）", anchor="w").pack(fill="x", pady=(6, 3))
+        self.cert_var = StringVar(value=str(cert_default))
+        self._build_file_row(frame, self.cert_var, "选择证书文件").pack(fill="x", pady=(0, 6))
 
-        Label(frame, text="私钥文件（PEM，留空用数据目录 key.pem）", anchor="w").pack(fill="x", pady=(0, 3))
-        self.key_var = StringVar(value=self.config.get("server", "https_key", ""))
-        key_entry = Entry(frame, textvariable=self.key_var)
-        key_entry.pack(fill="x", pady=(0, 10))
-        key_entry.bind("<FocusOut>", lambda _e: self.on_https_changed())
+        Label(frame, text="私钥文件（PEM，清空则用数据目录 key.pem）", anchor="w").pack(fill="x", pady=(0, 3))
+        self.key_var = StringVar(value=str(key_default))
+        self._build_file_row(frame, self.key_var, "选择私钥文件").pack(fill="x", pady=(0, 10))
 
         Button(frame, text="启动服务", command=self.on_start).pack(fill="x", pady=(10, 0))
 
