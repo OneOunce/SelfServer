@@ -379,10 +379,14 @@ class GUI:
         else:
             self.root.geometry("640x560")
         if maximized:
+            # Windows 只认 wm state("zoomed")；X11 的部分窗口管理器需要 attributes(-zoomed)
             try:
-                self.root.attributes("-zoomed", True)
-            except Exception:
                 self.root.state("zoomed")
+            except Exception:
+                try:
+                    self.root.attributes("-zoomed", True)
+                except Exception:
+                    pass
 
     def _bind_window_geometry_save(self):
         """Save window geometry and maximized state after resize/move/state change."""
@@ -396,21 +400,40 @@ class GUI:
         self.root.bind("<Configure>", _on_configure)
 
     def _is_maximized(self) -> bool:
-        """Return True if the main window is currently maximized."""
+        """Return True if the main window is currently maximized.
+
+        Windows 上 attributes("-zoomed") 会直接抛 TclError（该属性只属于 X11），
+        所以先问 wm_state：Windows 最大化返回 "zoomed"，X11 上它一般返回 "normal"，
+        那时再用 attributes("-zoomed") 兜底。
+        """
+        try:
+            if self.root.wm_state() == "zoomed":
+                return True
+        except Exception:
+            pass
         try:
             return bool(self.root.attributes("-zoomed"))
         except Exception:
-            return self.root.wm_state() == "zoomed"
+            return False
 
     def _save_window_state(self):
-        """Persist the current window geometry and maximized state."""
+        """Persist the current window geometry and maximized state.
+
+        最大化时只记状态、不覆盖 geometry：此时 Tk 报告的是屏幕尺寸，
+        存下来会让下次「还原」得到错误的大小。
+        """
         maximized = self._is_maximized()
-        self.config.set("gui", "window_maximized", str(maximized).lower())
-        if not maximized:
-            geo = self.root.geometry()
-            if geo:
-                self.config.set("gui", "window_geometry", geo)
-        self.config.save()
+        state = "true" if maximized else "false"
+        geometry = "" if maximized else (self.root.geometry() or "")
+        changed = False
+        if self.config.get("gui", "window_maximized", "false") != state:
+            self.config.set("gui", "window_maximized", state)
+            changed = True
+        if geometry and self.config.get("gui", "window_geometry", "") != geometry:
+            self.config.set("gui", "window_geometry", geometry)
+            changed = True
+        if changed:
+            self.config.save()
 
     def on_checkbox_changed(self):
         """Save checkbox states immediately when toggled."""
@@ -492,6 +515,8 @@ class GUI:
 
     def exit_application(self):
         """Stop the server and quit the GUI."""
+        # 退出前再存一次：<Configure> 的保存带 500ms 防抖，退出瞬间的改动会来不及落盘
+        self._save_window_state()
         self.on_stop()
         if self._tray_icon:
             self._tray_icon.show()
