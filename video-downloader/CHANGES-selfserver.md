@@ -190,6 +190,20 @@ Chromium 系的 App-Bound 加密让 yt-dlp 读不到本机 Cookie（见改动五
   必须改，否则浏览器仍由项目内 node 派生、照样被杀。
 - 未注入该变量时（独立运行、历史宿主）行为与改动前完全一致。
 
+## 改动十一：抖音增加「临时无头浏览器抓播放地址」通道
+
+上游的两条抖音通道都依赖抖音返回详情数据：游客分享页 `_ROUTER_DATA`（实测 2026-10 起只剩页面配置，无 `play_addr`）与
+`scripts/douyin-anonymous-resolver.js`（拦截详情 JSON）；而详情接口早已要求浏览器端生成的 `a_bogus` 签名，yt-dlp 也未实现。
+本模块新增 `scripts/douyin-media-resolver.js`，改走「真实浏览器」路线：
+
+- 用临时无头 Chrome（`findBrowser()` 找 Chrome/Edge）打开 `https://www.douyin.com/video/<id>`，通过 CDP 监听
+  `Network.requestWillBeSent`，**直接抓页面自己发出的媒体请求地址**（不解析 JSON，对接口风控不敏感）
+- 网页播放器用 MSE 分轨播放：视频轨与音频轨是两条独立请求，因此返回值除 `url` 外还有 `audioUrl`，
+  由 `mergeAvTracks()` 用 FFmpeg `-c copy` 无损合并（不重编码）；拿到 m3u8 时不单抓音轨（HLS 自带音视频）
+- 降级链（`runDouyinJob()`）：游客分享页 → 隔离匿名会话 → 登录态 yt-dlp（`cookies.txt`）→ 本通道，任一环成功即停
+- 隐私：cookie 只从本机 `cookies.txt` 读入临时浏览器，不导出、不落盘、不上传；临时 profile 用后即删
+- 本通道与匿名会话一样用 `JS_NODE` 起子进程，因此受「改动十」的 node 位置问题影响
+
 ## 未改动的部分（上游安全不变量全部保留）
 
 - 环回绑定 `server.listen(port, '127.0.0.1')`
