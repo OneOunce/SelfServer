@@ -659,6 +659,7 @@ async function saveDouyinVideo(job, videoUrl, partFile, requestHeaders = {}, kin
 // ── 抖音：带登录态的临时浏览器抓播放地址（内嵌版新增）──
 // yt-dlp 的抖音提取器缺 a_bogus 签名实现，只能靠真实浏览器拿到媒体请求地址。
 const DOUYIN_MEDIA_RESOLVER = path.join(__dirname, 'scripts', 'douyin-media-resolver.js');
+const DOUYIN_MIX_RESOLVER = path.join(__dirname, 'scripts', 'douyin-mix-resolver.js');
 
 function getDouyinMediaInfo(id) {
   return new Promise((resolve, reject) => {
@@ -716,6 +717,77 @@ function getDouyinMediaInfo(id) {
   });
 }
 
+// 枚举抖音合集（剧集）列表，走独立的 douyin-mix-resolver.js。只取「集号 → 视频 id → 标题」，
+// 不带播放地址——每集直链是带签名的、几小时就过期，轮到那一集时再单独解析更稳。
+function getDouyinMixInfo(id, onProgress) {
+  return new Promise((resolve, reject) => {
+    if (!JS_NODE || !fs.existsSync(DOUYIN_MIX_RESOLVER)) {
+      return reject(new Error('临时浏览器组件不可用'));
+    }
+    const args = [DOUYIN_MIX_RESOLVER, String(id), hasCookieFile() ? COOKIES_FILE : '', ACTIVE_PROXY || ''];
+    const child = spawn(JS_NODE, args, {
+      windowsHide: true, stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      env: { ...process.env, NO_COLOR: '1' },
+    });
+    let stdout = '';
+    let stderr = '';
+    let progressBuf = '';
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) reject(error); else resolve(value);
+    };
+    // 枚举要开 5 页左右，正常 1-2 分钟；给 3 分钟上限，超时即取消子进程
+    const timer = setTimeout(() => { cancelResolver(child); finish(new Error('枚举合集剧集超时')); }, 180000);
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (data) => { stdout += data.toString('utf8'); });
+    child.stderr.on('data', (data) => {
+      const text = data.toString('utf8');
+      stderr = (stderr + text).slice(-600);
+      if (typeof onProgress !== 'function') return;
+      // 解析器用 `#progress <文案>` 回报进度，其余 stderr 当作错误信息留着
+      progressBuf += text;
+      const lines = progressBuf.split(/\r?\n/);
+      progressBuf = lines.pop() || '';
+      for (const line of lines) {
+        const found = line.match(/^#progress\s+(.*)$/);
+        if (found) onProgress(found[1]);
+      }
+    });
+    child.on('error', (error) => finish(new Error(`临时浏览器启动失败：${error.message}`)));
+    child.on('close', (code) => {
+      if (settled) return;
+      if (code !== 0) {
+        console.log(`[douyin-mix] exit=${code} stderr=${stderr.trim() || '(空)'}`);
+        return finish(new Error(stderr.trim() || '临时浏览器没有取到合集列表'));
+      }
+      try {
+        const data = JSON.parse(stdout);
+        const mixId = /^\d+$/.test(String(data.mixId || '')) ? String(data.mixId) : '';
+        const episodes = Array.isArray(data.episodes) ? data.episodes
+          .filter((item) => item && /^\d{15,25}$/.test(String(item.id || '')) && Number(item.episode) > 0)
+          .map((item) => ({
+            episode: Number(item.episode),
+            id: String(item.id),
+            title: safeFileName(item.title || `第${item.episode}集`),
+          })) : [];
+        finish(null, {
+          id: String(id),
+          mixId,
+          total: episodes.length || Number(data.total) || 0,
+          current: Number(data.current) || 0,
+          episodes,
+        });
+      } catch (error) {
+        finish(new Error(`合集数据无效：${error.message}`));
+      }
+    });
+  });
+}
+
 function isDouyinMediaUrl(value) {
   const url = String(value || '');
   if (!/^https?:/i.test(url)) return false;
@@ -728,7 +800,10 @@ function isDouyinMediaUrl(value) {
 //   2) 隔离匿名临时会话                —— 上游兜底
 //   3) 登录态 yt-dlp（cookies.txt）    —— 抖音详情接口要 a_bogus 签名，yt-dlp 目前做不到
 //   4) 临时浏览器抓媒体请求地址         —— 实测可用，能拿到 douyinvod CDN 的签名直链
-function runDouyinJob(job) {
+async function runDouyinJob(job) {
+  // 勾了「下载整个合集」：先枚举剧集（这一条会顺带拿到自己在合集里的集号），
+  // 再把兄弟剧集排队；枚举失败只写进 note，不影响本次下载。
+  if (job.downloadMix && !job.mixPrepared) await prepareDouyinMix(job);
   runDouyinVisitorChain(job).catch((error) => {
     if (job.douyinYtTried) { runDouyinViaBrowserWithReason(job, error); return; }
     job.douyinYtTried = true;
@@ -738,6 +813,49 @@ function runDouyinJob(job) {
     job.err = '';
     runYtdlpJob(job, { douyinFallback: true, cookieBrowsers: [] });
   });
+}
+
+// 合集任务的文件名前缀：第 07 集（补零，按名称排序时不会 1、10、2 乱序）
+function mixPrefix(job) {
+  const index = Number(job && job.mixIndex);
+  if (!index) return '';
+  const width = Number(job && job.mixTotal) >= 100 ? 3 : 2;
+  return `第${String(index).padStart(width, '0')}集 `;
+}
+
+async function prepareDouyinMix(job) {
+  job.mixPrepared = true;
+  let id = extractDouyinVideoId(job.url);
+  if (!id) {
+    try {
+      const resolved = await fetchText(job.url);
+      id = extractDouyinVideoId(resolved.url)
+        || String(resolved.text.match(/"(?:aweme_id|itemId)"\s*:\s*"(\d{15,25})"/i)?.[1] || '');
+    } catch { id = ''; }
+  }
+  if (!id) { job.mixNote = '合集枚举失败：没能从链接里识别出视频编号'; return; }
+  job.phase = '枚举合集剧集';
+  try {
+    const mix = await getDouyinMixInfo(id, (message) => { job.phase = `枚举合集剧集 · ${message}`; });
+    if (!mix.mixId || !mix.episodes.length) { job.mixNote = '该视频不属于合集，按单条下载'; return; }
+    const mine = mix.episodes.find((item) => item.id === id);
+    if (mine) { job.mixIndex = mine.episode; job.mixTotal = mix.total; }
+    let queued = 0;
+    for (const item of mix.episodes) {
+      if (item.id === id) continue;
+      const url = `https://www.douyin.com/video/${item.id}`;
+      let active = false;
+      for (const other of jobs.values()) if (other.url === url && isActive(other)) { active = true; break; }
+      if (active) continue;
+      newJob(url, job.dir, { mixIndex: item.episode, mixTotal: mix.total });
+      queued += 1;
+    }
+    const where = mine ? `当前第 ${mine.episode} 集` : '当前视频';
+    job.mixNote = `该视频属于合集（共 ${mix.total} 集，${where}），已排队 ${queued} 集`;
+  } catch (error) {
+    job.mixNote = `合集枚举失败：${error.message}`.slice(0, 120);
+    job.err = '';
+  }
 }
 
 async function runDouyinVisitorChain(job) {
@@ -960,7 +1078,7 @@ async function saveDouyinToDir(job, info, firstPhaseLabel) {
   const tempDir = job.stageDir || path.join(job.dir, '.视频下载器临时');
   let partFile = '';
   try {
-    job.name = `${info.title} [${info.id}].mp4`;
+    job.name = `${mixPrefix(job)}${info.title} [${info.id}].mp4`;
     job.file = path.join(job.dir, job.name);
     if (fs.existsSync(job.file)) {
       const streams = inspectMedia(job.file);
@@ -968,7 +1086,7 @@ async function saveDouyinToDir(job, info, firstPhaseLabel) {
         job.status = 'done'; job.phase = '完成'; job.pct = 100; job.note = '此前已下载过';
         return;
       }
-      job.file = path.join(job.dir, `${info.title} [${info.id}-${job.id.slice(0, 4)}].mp4`);
+      job.file = path.join(job.dir, `${mixPrefix(job)}${info.title} [${info.id}-${job.id.slice(0, 4)}].mp4`);
       job.name = path.basename(job.file);
     }
 
@@ -1254,7 +1372,7 @@ function pumpQueue() {
 // 用定时兜底自动补位，比在每个分支里手动回调更不容易漏。
 setInterval(pumpQueue, 700).unref();
 
-function newJob(url, dir) {
+function newJob(url, dir, options = {}) {
   if (!isDirAllowed(dir)) throw httpError(403, '该保存目录不在允许的目录范围内，请在宿主页面中重新选择');
   // 有宿主搬运通道时，一切中间产物都落在项目盘内（那里对本进程可写），
   // 完成后再由宿主搬进目标目录；否则按原样直接写目标目录。
@@ -1294,7 +1412,15 @@ function newJob(url, dir) {
   // 防内存泄漏:任务 Map 只增不减,超 60 条时清掉最老的已结束任务(进行中与排队中的不动),保留最近 40
   if (jobs.size > 60) { [...jobs.values()].sort((a, b) => a.t - b.t).slice(0, jobs.size - 40).forEach((j) => { if (!isActive(j)) dropJob(j.id); }); }
   const id = crypto.randomBytes(5).toString('hex');
-  const job = { id, url, name: url, pct: 0, speed: '', eta: '', status: 'queued', err: '', file: '', dir, stageDir, merging: false, phase: '排队中', attempt: 1, t: Date.now() };
+  const job = {
+    id, url, name: url, pct: 0, speed: '', eta: '', status: 'queued', err: '', file: '', dir, stageDir,
+    merging: false, phase: '排队中', attempt: 1, t: Date.now(),
+    // 合集相关：勾选标记、该视频在合集里的集号与总集数、给界面看的说明
+    downloadMix: options.downloadMix === true,
+    mixIndex: Number(options.mixIndex) || 0,
+    mixTotal: Number(options.mixTotal) || 0,
+    mixNote: '',
+  };
   jobs.set(id, job);
   if (runningCount() >= MAX_PARALLEL_DOWNLOADS) pendingQueue.push(id);
   else startJob(job);
@@ -1322,7 +1448,7 @@ function runYtdlpJob(job, options = {}) {
   const cookieBrowsers = options.cookieBrowsers || (isXhs ? XHS_COOKIE_BROWSERS : []);
   const siteName = options.douyinFallback ? '抖音' : (isXhs ? '小红书' : (isYouTubeUrl(url) ? 'YouTube' : '该网站'));
   const tempDir = path.join(outDir, '.yt-dlp', job.id);
-  const args = ['--no-config', '--encoding', 'utf-8', '--newline', '--progress', '--no-playlist', '--no-overwrites', '--abort-on-unavailable-fragments', '-P', outDir, '-P', `temp:${tempDir}`, '-o', '%(title).80s [%(id)s].%(ext)s',
+  const args = ['--no-config', '--encoding', 'utf-8', '--newline', '--progress', '--no-playlist', '--no-overwrites', '--abort-on-unavailable-fragments', '-P', outDir, '-P', `temp:${tempDir}`, '-o', `${mixPrefix(job)}%(title).80s [%(id)s].%(ext)s`,
     '--print', 'after_move:__FINAL_FILE__%(filepath)s',
     '--socket-timeout', '20',                       // 20秒握手/读取超时:网络抖一下就快速失败重来,不再卡 0.0% 干等
     '--retries', '10', '--fragment-retries', '10',  // 偶发失败自动重试10次:治 B站 TLS 握手偶发超时导致的硬失败
@@ -1533,6 +1659,9 @@ button.primary:hover{background:var(--blue-hover);border-color:var(--blue-hover)
 button:disabled{opacity:.45;cursor:default;transform:none}
 .formerr{display:none;color:var(--red);font-size:12px;margin:10px 2px 0;line-height:1.55}
 .formerr.show{display:block}
+.mixopt{display:flex;align-items:center;gap:7px;margin:12px 2px 0;color:var(--tx2);font-size:12px;cursor:pointer;user-select:none;-webkit-user-select:none}
+.mixopt input{width:auto;margin:0;flex:none;accent-color:var(--blue)}
+.mixnote{margin:8px 2px 0;color:var(--tx2);font-size:11px;line-height:1.5}
 .dirrow{display:flex;align-items:center;gap:14px;margin-top:22px;padding-top:20px;border-top:1px solid var(--line)}
 .location{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px}
 .location .eyebrow{color:var(--tx3);font-size:11px}
@@ -1580,6 +1709,7 @@ button:disabled{opacity:.45;cursor:default;transform:none}
     <input id="url" type="text" placeholder="粘贴抖音、小红书、B站、YouTube 等视频链接" autocomplete="off" autofocus>
     <button id="go" class="primary">开始下载</button>
   </div>
+  <label class="mixopt" title="仅对抖音合集有效：贴其中任意一集，其余剧集会自动排队下载"><input type="checkbox" id="mixAll"> 下载整个合集（抖音：把同一合集的其它剧集一起排队）</label>
   <div class="formerr" id="formErr"></div>
   <p style="color:var(--tx3);font-size:11px;line-height:1.6;margin-top:12px">文件只保存在你的电脑里，不会上传到我的服务器。不同网站能下载的内容和清晰度可能不同。</p>
   <div class="dirrow">
@@ -1610,14 +1740,15 @@ function render(list){$('#clearHistory').disabled=list.some(j=>j.status==='runni
   const ahead=Math.max(0,(j.queuePos||1)-1);
   const st=j.status==='done'?'<span class="st-done">下载好了'+(j.note?' · '+esc(j.note):'')+'</span>':j.status==='staged'?'<span class="st-warn">下载好了，未搬移</span>':j.status==='error'?'<span class="st-err">下载失败</span>':j.status==='queued'?'<span class="st-queue">'+esc(j.phase||'排队中')+' · 前面还有 '+ahead+' 个任务</span>':running;
   const detail=j.status==='staged'?(j.note?'<div class="warn">'+esc(j.note)+'</div>':''):(j.err?'<div class="err">'+esc(j.err)+'</div>':'');
+  const mixLine=j.mixNote?'<div class="mixnote">'+esc(j.mixNote)+'</div>':'';
   const action=j.status==='done'||j.status==='staged'?'<a href="#" data-reveal-job="'+esc(j.id)+'">打开文件所在位置</a>':j.status==='error'?'<a href="#" data-retry-job="'+esc(j.id)+'">再试一次</a>':'';
-  return '<div class="job '+esc(j.status)+'"><div class="name">'+esc(j.name)+'</div><div class="bar"><i style="width:'+j.pct+'%"></i></div><div class="meta"><span>'+st+'</span>'+action+'</div>'+detail+'</div>';
+  return '<div class="job '+esc(j.status)+'"><div class="name">'+esc(j.name)+'</div><div class="bar"><i style="width:'+j.pct+'%"></i></div><div class="meta"><span>'+st+'</span>'+action+'</div>'+mixLine+detail+'</div>';
 }).join(''):'<div class="empty">还没有下载记录，贴一个链接试试。</div>';$('#jobs').querySelectorAll('[data-reveal-job]').forEach(a=>a.addEventListener('click',e=>{e.preventDefault();api('/api/reveal',{id:a.dataset.revealJob});}));
 $('#jobs').querySelectorAll('[data-retry-job]').forEach(a=>a.addEventListener('click',async e=>{e.preventDefault();if(a.dataset.busy)return;a.dataset.busy='1';a.textContent='正在重试…';try{await api('/api/retry',{id:a.dataset.retryJob});tick();}catch(error){const field=$('#formErr');field.textContent=error.message;field.classList.add('show');a.textContent='重试';delete a.dataset.busy;}}));}
 $('#clearHistory').onclick=async()=>{const btn=$('#clearHistory');if(btn.disabled)return;btn.disabled=true;btn.textContent='正在清空…';try{await api('/api/clear-history',{});await tick();}catch(error){const field=$('#formErr');field.textContent=error.message||'清空记录失败';field.classList.add('show');}finally{btn.textContent='清空记录（不会删视频）';}};
 async function refreshDir(){try{const c=await api('/api/config');if(c&&c.dir)$('#dir').textContent=c.dir;}catch{}}
 async function tick(){const l=await api('/api/jobs');render(l);if(document.visibilityState==='visible')refreshDir();if(l.some(j=>j.status==='running'||j.status==='queued'))setTimeout(tick,800);else setTimeout(tick,3000);}
-$('#go').onclick=async()=>{const input=$('#url'),btn=$('#go'),err=$('#formErr'),u=input.value.trim();if(!u)return;err.classList.remove('show');err.textContent='';btn.disabled=true;btn.textContent='正在添加…';try{await api('/api/download',{url:u});input.value='';tick();}catch(e){err.textContent=e.message||'下载任务创建失败';err.classList.add('show');}finally{btn.disabled=false;btn.textContent='开始下载';}};
+$('#go').onclick=async()=>{const input=$('#url'),btn=$('#go'),err=$('#formErr'),u=input.value.trim();if(!u)return;err.classList.remove('show');err.textContent='';btn.disabled=true;btn.textContent='正在添加…';try{await api('/api/download',{url:u,mix:$('#mixAll').checked});input.value='';tick();}catch(e){err.textContent=e.message||'下载任务创建失败';err.classList.add('show');}finally{btn.disabled=false;btn.textContent='开始下载';}};
 $('#url').addEventListener('keydown',e=>{if(e.key==='Enter')$('#go').click();});
 /* 「更改」「打开文件夹」按钮已停用，对应事件一并注释（元素不在 DOM 里，
    保留这两行会因 $('#pick') 为 null 抛错，导致后面的 refreshConf()/tick() 都不执行）。
@@ -1693,7 +1824,7 @@ function publicJob(job) {
   const { id, name, pct, speed, eta, status, err, merging, phase, attempt, note, t } = job;
   // 排队中的任务把「第几位」算进 phase，前端不必自己数队列
   const queuePos = status === 'queued' ? pendingQueue.indexOf(id) + 1 : 0;
-  return { id, name, pct, speed, eta, status, err, merging, phase: status === 'queued' ? `排队中 · 第 ${queuePos} 位` : phase, attempt, note, t, queuePos };
+  return { id, name, pct, speed, eta, status, err, merging, phase: status === 'queued' ? `排队中 · 第 ${queuePos} 位` : phase, attempt, note, t, queuePos, mixNote: job.mixNote || '' };
 }
 
 function responseHeaders(contentType, extra = {}) {
@@ -1833,7 +1964,7 @@ const server = http.createServer(async (req, res) => {
     const previous = typeof b.id === 'string' ? jobs.get(b.id) : null;
     if (!previous || previous.status !== 'error') return json(res, { err: '没有找到可重试的失败任务' }, 400);
     for (const j of jobs.values()) if (j.url === previous.url && isActive(j)) return json(res, { id: j.id, note: '已在下载中' });
-    return json(res, { id: newJob(previous.url, previous.dir).id });
+    return json(res, { id: newJob(previous.url, previous.dir, { mixIndex: previous.mixIndex, mixTotal: previous.mixTotal }).id });
   }
   if (req.url === '/api/clear-history') {
     let cleared = 0;
@@ -1863,7 +1994,7 @@ const server = http.createServer(async (req, res) => {
     }
     for (const j of jobs.values()) if (j.url === url && isActive(j)) return json(res, { id: j.id, note: '已在下载中' });  // 去重:同链接正在下或已排队就不重复起
     reloadConf();                                            // 以磁盘目录为准,避免用到宿主刚改过之前的旧值
-    return json(res, { id: newJob(url, conf.dir).id });
+    return json(res, { id: newJob(url, conf.dir, { downloadMix: b.mix === true }).id });
   }
   if (req.url === '/api/pick-dir') {
     // 异步 spawn:选择框会一直开着直到用户操作,若用 spawnSync 会阻塞整个单线程服务(下载全假卡)

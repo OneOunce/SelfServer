@@ -21,6 +21,8 @@ foreach ($entry in @(@('node.exe', $deps.node.executableSha256), @('ffmpeg.exe',
 if ($LASTEXITCODE -ne 0) { throw 'server.js syntax check failed.' }
 & $Node --check (Join-Path $Root 'scripts\douyin-anonymous-resolver.js')
 if ($LASTEXITCODE -ne 0) { throw 'Douyin anonymous resolver syntax check failed.' }
+& $Node --check (Join-Path $Root 'scripts\douyin-mix-resolver.js')
+if ($LASTEXITCODE -ne 0) { throw 'Douyin mix resolver syntax check failed.' }
 & $Node (Join-Path $Root 'tests\source-smoke.js')
 if ($LASTEXITCODE -ne 0) { throw 'Link parser smoke test failed.' }
 & $Node (Join-Path $Root 'tests\runtime.js')
