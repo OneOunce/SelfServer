@@ -15,7 +15,7 @@ const crypto = require('crypto');
 const { once } = require('events');
 const { finished } = require('stream/promises');
 const { StringDecoder } = require('string_decoder');
-const { verifiedRuntime, useModuleTemp } = require('./scripts/runtime');
+const { verifiedRuntime, verifiedRuntimePath, useModuleTemp } = require('./scripts/runtime');
 const yangshipin = require('./scripts/yangshipin');
 const { describeDownloadError } = require('./scripts/download-errors');
 const browserDiscovery = require('./scripts/browser-resolver');
@@ -44,8 +44,28 @@ const DOUYIN_ANONYMOUS_RESOLVER = path.join(__dirname, 'scripts', 'douyin-anonym
 
 // ── 环境探测 ──
 const IS_WIN = process.platform === 'win32';
+// 宿主注入的「项目外 node」。本机安全组件按可执行文件所在路径划界：位于项目目录内的
+// 程序写不出该目录，它派生出来的临时浏览器（CDP 解析器）还会被立刻结束（退出码
+// 0x80000003），抖音的匿名会话 / 浏览器通道因此全废、只剩不依赖浏览器的 yt-dlp。
+// 宿主会把同一份 node.exe 复制到项目外并用它启动本模块，这里再校验一次哈希，
+// 浏览器类解析器改由它派生。未注入或校验不过时行为与之前完全一致。
+const EXTERNAL_NODE = String(process.env.SELF_NODE_PATH || '');
+function pickNode() {
+  if (EXTERNAL_NODE) {
+    const verified = verifiedRuntimePath(EXTERNAL_NODE, DEPENDENCIES.node.executableSha256);
+    if (verified) {
+      console.log(`[node] 浏览器类解析器使用项目外 node：${verified}`);
+      return verified;
+    }
+    console.log(`[node] SELF_NODE_PATH 校验未通过，回退模块自带 node：${EXTERNAL_NODE}`);
+  }
+  return verifiedRuntime(__dirname, 'node.exe', DEPENDENCIES.node.executableSha256);
+}
 function which(bin) {
-  if (IS_WIN) return verifiedRuntime(__dirname, bin + '.exe', bin === 'node' ? DEPENDENCIES.node.executableSha256 : DEPENDENCIES.ffmpeg.sha256);
+  if (IS_WIN) {
+    if (bin === 'node') return pickNode();
+    return verifiedRuntime(__dirname, bin + '.exe', DEPENDENCIES.ffmpeg.sha256);
+  }
   // 优先系统安装版(pip/brew 形式,冷启动秒开);没有再用自带 bundled(PyInstaller 打包版功能相同,但每次运行要解压自己、冷启动慢)
   const cands = [`/opt/homebrew/bin/${bin}`, `/usr/local/bin/${bin}`, `/usr/bin/${bin}`, bin];
   for (const c of cands) {

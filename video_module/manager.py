@@ -17,6 +17,7 @@ import json
 import os
 import platform
 import secrets
+import shutil
 import socket
 import subprocess
 import threading
@@ -32,6 +33,13 @@ START_PROBE_ATTEMPTS = 30
 START_PROBE_INTERVAL = 0.3
 LOG_MAX_BYTES = 2 * 1024 * 1024
 LOG_TAIL_CHARS = 200
+
+# 本机安全组件按可执行文件自身所在路径划界：项目目录内的程序写不出该目录，它派生出来的
+# 临时浏览器还会被立刻结束（退出码 0x80000003）。同一份二进制换个位置就正常，因此宿主
+# 把模块自带的 node.exe 复制到项目外，专供浏览器类解析器使用（模块内见 SELF_NODE_PATH）。
+# 存放位置必须在项目目录之外：实测 %LOCALAPPDATA% 与 %ProgramFiles% 均不受限，而项目目录
+# 及其子目录（含新建副本）一律被拦。
+RESOLVER_NODE_DIR = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "SelfServer" / "runtime"
 
 
 class VideoDownloaderManager:
@@ -97,9 +105,26 @@ class VideoDownloaderManager:
         bundled = self.module_dir / "bin" / "node.exe"
         if bundled.is_file():
             return str(bundled)
-        from shutil import which
+        return shutil.which("node") or ""
 
-        return which("node") or ""
+    def resolver_node(self) -> str:
+        """准备一颗位于项目外的 node.exe（浏览器类解析器专用），返回其路径；失败返回空串。
+
+        只复制、不换版本：靠的是「同一份二进制换个位置」，而不是另一颗 node。
+        目标已存在且大小一致时视为上次复制仍然有效，跳过重复复制（模块侧还会再校验哈希）。
+        """
+        source = self.module_dir / "bin" / "node.exe"
+        if not source.is_file():
+            return ""
+        target = RESOLVER_NODE_DIR / "node.exe"
+        try:
+            if target.is_file() and target.stat().st_size == source.stat().st_size:
+                return str(target)
+            RESOLVER_NODE_DIR.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+            return str(target) if target.is_file() else ""
+        except OSError:
+            return ""
 
     # ---------- 端口探测 ----------
 
@@ -396,12 +421,20 @@ class VideoDownloaderManager:
                 env["TMP"] = str(module_temp)
             except OSError:
                 pass
+            # 项目目录内的程序写不出该目录、它派生的临时浏览器还会被安全组件结束，
+            # 所以浏览器类解析器改用项目外的同一份 node（模块侧按哈希再校验一次）。
+            # 拿不到项目外副本时保持原样：下载功能不受影响，只是抖音的浏览器通道不可用。
+            resolver_node = self.resolver_node()
+            node_executable = self._node_executable()
+            if resolver_node:
+                env["SELF_NODE_PATH"] = resolver_node
+                node_executable = resolver_node
 
             try:
                 self._open_log()
                 flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
                 self._proc = subprocess.Popen(
-                    [self._node_executable(), "server.js"],
+                    [node_executable, "server.js"],
                     cwd=str(self.module_dir),
                     env=env,
                     stdin=subprocess.DEVNULL,

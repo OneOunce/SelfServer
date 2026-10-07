@@ -4,12 +4,16 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 
-function verifiedRuntime(root, filename, sha256) {
-  const file = path.join(root, 'bin', filename);
+// 校验任意绝对路径上的运行时文件：哈希对得上才返回该路径，否则返回 null。
+function verifiedRuntimePath(file, sha256) {
   try {
-    if (!/^[a-f0-9]{64}$/i.test(sha256) || !fs.statSync(file).isFile()) return null;
+    if (!file || !/^[a-f0-9]{64}$/i.test(sha256) || !fs.statSync(file).isFile()) return null;
     return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex') === sha256.toLowerCase() ? file : null;
   } catch { return null; }
+}
+
+function verifiedRuntime(root, filename, sha256) {
+  return verifiedRuntimePath(path.join(root, 'bin', filename), sha256);
 }
 
 // Some security software or folder policies make the user profile temp folder
@@ -30,4 +34,4 @@ function useModuleTemp(root) {
   } catch { return ''; }
 }
 
-module.exports = { verifiedRuntime, useModuleTemp };
+module.exports = { verifiedRuntime, verifiedRuntimePath, useModuleTemp };

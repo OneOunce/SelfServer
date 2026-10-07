@@ -167,6 +167,29 @@ Chromium 系的 App-Bound 加密让 yt-dlp 读不到本机 Cookie（见改动五
   `Origin` 会被判 403，表现为所有 POST 失败）。放宽后仍受「宿主注入的来源名单」与
   「Host 白名单」双重约束，防护强度不变
 
+## 改动十：浏览器类解析器改用「项目外的 node」
+
+本机安全组件按**可执行文件自身所在路径**划界（实测，见下）：`C:\SelfServer` 与 `C:\WORK`
+这两棵树里的程序写不出该树；更关键的是，**它派生出来的临时浏览器会被立刻结束**
+（退出码 `2147483651` = `0x80000003`，stderr 全空）。抖音的「隔离匿名会话」与
+「临时浏览器抓地址」两条通道都要临时 Chrome，于是内嵌运行时这两条全废、只剩不依赖
+浏览器的 yt-dlp 兜底，产物也从 H.264 变成 HEVC（本机没装 HEVC 解码扩展 → 缩略图消失）。
+
+同一份二进制换个位置就正常，因此宿主把模块自带的 `bin\node.exe` 复制到
+`%LOCALAPPDATA%\SelfServer\runtime\`，用它与 `SELF_NODE_PATH` 一起启动模块：
+浏览器类解析器改由项目外那颗 node 派生，下载 / 合并仍走模块内的 `yt-dlp.exe`/`ffmpeg.exe`
+与「staging + 宿主搬运」。
+
+- 宿主侧（SelfServer `video_module/manager.py`）：`resolver_node()` 负责复制（按大小判断是否
+  需要重做，只复制、不换版本），`start()` 注入 `SELF_NODE_PATH` 并用它启动 `server.js`；
+  拿不到项目外副本时全部回退原行为，下载功能不受影响。
+- 模块侧（`server.js`）：`which('node')` 的 Windows 分支新增 `pickNode()`，优先取
+  `SELF_NODE_PATH`，并用 `verifiedRuntimePath()`（`scripts/runtime.js` 新增）按
+  `DEPENDENCIES.node.executableSha256` **再校验一次哈希**；校验不过就回退模块自带 node 并
+  在日志里写明原因。`JS_NODE` 是两条抖音解析器 `spawn()` 用的可执行文件，因此这一处
+  必须改，否则浏览器仍由项目内 node 派生、照样被杀。
+- 未注入该变量时（独立运行、历史宿主）行为与改动前完全一致。
+
 ## 未改动的部分（上游安全不变量全部保留）
 
 - 环回绑定 `server.listen(port, '127.0.0.1')`
@@ -202,6 +225,7 @@ Chromium 系的 App-Bound 加密让 yt-dlp 读不到本机 Cookie（见改动五
 | `NO_OPEN` | 设为 `1` 时不自动打开浏览器 | SelfServer 启动时固定注入 |
 | `FRAME_ANCESTORS` | 注入 CSP `frame-ancestors` 的来源列表 | SelfServer 启动时传入；手动启动缺省为 `*` |
 | `VIDEO_DOWNLOADER_NO_TEMP_OVERRIDE` | 设为 `1` 时不改写临时目录 | 默认不设置 |
+| `SELF_NODE_PATH` | 项目外的 node.exe 绝对路径，浏览器类解析器改由它派生（按哈希校验，不过则回退自带 node） | SelfServer 启动时注入（见改动十） |
 
 ## 运行组件
 
