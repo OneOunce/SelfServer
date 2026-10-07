@@ -1275,15 +1275,18 @@ function newJob(url, dir) {
   const probe = path.join(stageDir, '.write-test-' + crypto.randomBytes(6).toString('hex'));
   try { fs.writeFileSync(probe, '', { flag: 'wx' }); }
   catch (error) {
-    // 定位结论：本机 360 的文件系统过滤驱动按「可执行文件所在路径」划界，
-    // 项目目录内的进程不能直接写用户数据目录；同一份二进制换个位置就能写。
+    // 实测结论（2026-10-07，探针可复现）：本机安全组件按「可执行文件自身所在的路径」划界——
+    // 位于 C:\SelfServer（以及 C:\WORK）树内的程序写不出该树，而同一份二进制复制到
+    // %LOCALAPPDATA%、%ProgramFiles% 下就能写。改文件名、原地重写文件、改成单独启动，
+    // 全都不起作用（限制与文件内容/哈希/启动者无关，只认路径）。
     // 因此有宿主搬运通道时，下载落在项目盘内再由宿主搬过去。
     const hint = /EPERM|EACCES|permission/i.test(String(error.code || '') + error.message)
       ? (RELAY_URL
         ? '。目标目录对该进程不可写，下载会先落在项目盘内再由宿主搬运'
-        : '。本机安全组件（360 文件系统防护）按可执行文件所在路径划界：'
-          + '从 SelfServer 目录启动的进程不能直接写用户数据目录，而同一份程序单独启动即可写。'
-          + '请重启视频下载服务以启用宿主搬运通道，或临时改选项目所在磁盘内的目录')
+        : '。本机安全组件按「可执行文件自身所在的路径」划界：位于受保护目录（如 SelfServer 项目目录）'
+          + '内的程序写不出该目录。把同一份程序复制到别的位置就能写，仅改成单独启动无效。'
+          + '请重启视频下载服务以启用宿主搬运通道，或把保存位置改到该目录内，'
+          + '或把本模块整体移出该项目目录')
       : '';
     throw httpError(400, `保存目录无法写入：${error.message}${hint}`);
   }
