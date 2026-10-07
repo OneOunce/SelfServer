@@ -23,6 +23,10 @@ DEFAULT_CONFIG = {
     "security": {
         "db_password_b64": "",
     },
+    "database": {
+        # 留空 = 数据目录下的 site.db；可填任意路径以直接加载指定的库文件
+        "db_file": "",
+    },
     "everything": {
         "mount_points": '{"本地磁盘": "C:/"}',
     },
@@ -52,7 +56,7 @@ class Config:
         self.images_dir.mkdir(parents=True, exist_ok=True)
         self.upload_dir = Path(__file__).parent / "upload"
         self.upload_dir.mkdir(parents=True, exist_ok=True)
-        self.db_path = self.data_dir / "site.db"
+        self.db_path = self.data_dir / "site.db"   # 占位，load() 后按 [database] 重新解析
         self.parser = ConfigParser()
         self.load()
 
@@ -63,6 +67,27 @@ class Config:
             self.parser.read_dict(DEFAULT_CONFIG)
         if not self.parser.has_section("anonymous"):
             self.parser.add_section("anonymous")
+        if not self.parser.has_section("database"):
+            self.parser.add_section("database")
+        self._bind_db_path()
+
+    def _bind_db_path(self):
+        """按 [database] db_file 解析实际使用的数据库文件。
+
+        留空即数据目录下的 site.db（默认、也是旧配置的行为）；相对路径按数据目录解析，
+        绝对路径则直接加载该文件——用于挑选已有的某个库来加载。
+        """
+        raw = self.get("database", "db_file", "").strip()
+        path = Path(raw) if raw else self.data_dir / "site.db"
+        if not path.is_absolute():
+            path = self.data_dir / path
+        parent = path.parent
+        if parent and not parent.exists():
+            try:
+                parent.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+        self.db_path = path
 
     def save(self):
         with open(self.config_path, "w", encoding="utf-8") as f:
@@ -75,6 +100,18 @@ class Config:
         if not self.parser.has_section(section):
             self.parser.add_section(section)
         self.parser.set(section, key, value)
+
+    # --- 数据库文件 ---
+
+    def get_db_file(self) -> str:
+        """配置中记录的数据库文件路径；空字符串表示使用数据目录下的 site.db。"""
+        return self.get("database", "db_file", "").strip()
+
+    def set_db_file(self, value: str):
+        """设置要加载的数据库文件（传空值即恢复为数据目录下的 site.db）。"""
+        self.set("database", "db_file", value or "")
+        self.save()
+        self._bind_db_path()
 
     # --- HTTPS ---
 
@@ -194,8 +231,11 @@ class Config:
         self.config_path = new_dir / "config.ini"
         self.images_dir = new_dir / "images"
         self.images_dir.mkdir(parents=True, exist_ok=True)
-        self.db_path = new_dir / "site.db"
         self.load()
+        # 目录整体搬迁（含 site.db）后，数据库文件路径回归「数据目录内」，
+        # 否则新数据目录里的 config.ini 会继续带着旧目录的绝对路径。
+        self.set("database", "db_file", "")
+        self._bind_db_path()
         self.save()
 
 

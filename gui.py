@@ -541,11 +541,52 @@ class GUI:
             pass
         self.root.after(100, self._poll_tray_queue)
 
+    def on_db_file_changed(self):
+        """数据库文件输入框失焦：空值回到数据目录下的 site.db，否则直接加载该文件。"""
+        text = self.db_file_var.get().strip()
+        if not text:
+            self.config.set_db_file("")
+        else:
+            self.config.set_db_file(self._absolute_path(text))
+        self.db_file_var.set(str(self.config.db_path))
+        if not self.config.db_path.exists():
+            messagebox.showwarning(
+                "数据库文件不存在",
+                f"该路径下没有数据库文件，启动后会新建一个空库：\n{self.config.db_path}",
+            )
+
+    def on_pick_db_file(self):
+        """精确选择一个已有的 .db 文件来加载（而不是在目录里找固定名称的文件）。"""
+        path = filedialog.askopenfilename(
+            title="选择要加载的数据库文件",
+            initialdir=str(self.config.db_path.parent),
+            filetypes=[("SQLite 数据库", "*.db *.sqlite *.sqlite3"), ("所有文件", "*.*")],
+        )
+        if not path:
+            return
+        self.db_file_var.set(self._absolute_path(path))
+        self.on_db_file_changed()
+
     def on_change_data_dir(self):
         new_dir = filedialog.askdirectory(initialdir=str(self.config.data_dir))
         if not new_dir:
             return
-        new_dir_path = Path(new_dir).resolve()
+        self.apply_data_dir(Path(new_dir).resolve())
+
+    def on_data_dir_typed(self):
+        """数据库目录输入框失焦：手输路径按「选择目录」同一套流程处理。"""
+        text = self.data_dir_var.get().strip()
+        if not text:
+            self.data_dir_var.set(str(self.config.data_dir.resolve()))
+            return
+        new_dir = Path(self._absolute_path(text))
+        if new_dir.resolve() == self.config.data_dir.resolve():
+            self.data_dir_var.set(str(self.config.data_dir.resolve()))
+            return
+        self.apply_data_dir(new_dir)
+
+    def apply_data_dir(self, new_dir_path: Path):
+        """切换数据目录（含确认与迁移），对话框选择与手输路径共用。"""
         old_dir_path = self.config.data_dir.resolve()
         if new_dir_path == old_dir_path:
             return
@@ -620,20 +661,31 @@ class GUI:
 
     def _build_data_dir_row(self, parent):
         Label(parent, text="数据库目录：", anchor="w").pack(fill="x", pady=(10, 5))
+        self.data_dir_var = StringVar(value=str(self.config.data_dir.resolve()))
         row = Frame(parent)
-        row.pack(fill="x", pady=(0, 10))
-        path_text = str(self.config.data_dir.resolve())
-        path_label = Label(
-            row,
-            text=path_text,
+        row.pack(fill="x", pady=(0, 8))
+        dir_entry = Entry(row, textvariable=self.data_dir_var)
+        dir_entry.pack(side="left", fill="x", expand=True)
+        dir_entry.bind("<FocusOut>", lambda _e: self.on_data_dir_typed())
+        Button(row, text="选择…", width=8, command=self.on_change_data_dir).pack(side="right", padx=(8, 0))
+
+        Label(parent, text="数据库文件：", anchor="w").pack(fill="x", pady=(0, 5))
+        # 显示实际加载的绝对路径：可精确挑选任意位置的 .db 文件来加载
+        self.db_file_var = StringVar(value=str(self.config.db_path))
+        row2 = Frame(parent)
+        row2.pack(fill="x", pady=(0, 4))
+        db_entry = Entry(row2, textvariable=self.db_file_var)
+        db_entry.pack(side="left", fill="x", expand=True)
+        db_entry.bind("<FocusOut>", lambda _e: self.on_db_file_changed())
+        Button(row2, text="选择…", width=8, command=self.on_pick_db_file).pack(side="right", padx=(8, 0))
+        Label(
+            parent,
+            text="清空数据库文件即回到数据目录下的 site.db；配置文件与图片目录始终在「数据库目录」内。",
             anchor="w",
-            wraplength=420,
+            wraplength=460,
             justify="left",
-            fg="#555",
-        )
-        path_label.pack(side="left", fill="x", expand=True)
-        change_btn = Button(row, text="更改目录", width=10, command=self.on_change_data_dir)
-        change_btn.pack(side="right", padx=(8, 0))
+            fg="#666",
+        ).pack(fill="x", pady=(0, 10))
 
     def build_start_window(self):
         for widget in self.root.winfo_children():
@@ -782,6 +834,20 @@ class GUI:
             messagebox.showerror("错误", "端口号无效")
             return
 
+        # 界面上还没失焦的路径改动也一并落盘，避免「改了但没生效」
+        if hasattr(self, "db_file_var"):
+            text = self.db_file_var.get().strip()
+            self.config.set_db_file(self._absolute_path(text) if text else "")
+            self.db_file_var.set(str(self.config.db_path))
+
+        if self.config.get_db_file() and not self.config.db_path.exists():
+            ok = messagebox.askyesno(
+                "数据库文件不存在",
+                f"指定的数据库文件不存在：\n{self.config.db_path}\n\n启动后将新建一个空库，是否继续？",
+            )
+            if not ok:
+                return
+
         self.on_https_changed()
         if self.https_var.get():
             cert_path, key_path = self.config.get_https_paths()
@@ -832,6 +898,7 @@ class GUI:
             "数据库密码无法重置或找回。\n\n"
             "点击“确定”将把当前数据目录备份为带时间戳的旧目录，并创建一个全新的空数据目录。\n"
             "所有已有数据（用户、动态、书签、图片）都将保留在备份中，但新目录需要重新设置密码并创建账号。\n\n"
+            "注意：若「数据库文件」指向数据目录之外的位置，那个库文件不会被移动或删除，重置后也不会再自动加载它。\n\n"
             "是否继续？",
         )
         if not ok:
