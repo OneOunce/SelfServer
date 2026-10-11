@@ -487,8 +487,8 @@
     .video-stage {
         /* 窄屏不用固定像素高度，改用视口比例，避免超出屏幕；
            dvh 能避开手机浏览器地址栏收缩/展开造成的跳动 */
-        height: 68vh;
-        height: 68dvh;
+        height: 82vh;
+        height: 82dvh;
         min-height: 360px;
     }
     .vd-guide {
@@ -513,8 +513,8 @@
         font-size: 12.5px;
     }
     .video-stage {
-        height: 62vh;
-        height: 62dvh;
+        height: 76vh;
+        height: 76dvh;
         min-height: 300px;
     }
     .vd-guide {
