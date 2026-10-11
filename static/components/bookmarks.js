@@ -1,5 +1,6 @@
 const BOOKMARKS_COLLAPSE_KEY = 'selfserver.bookmarks.collapsed';
 const BOOKMARKS_VIEW_KEY = 'selfserver.bookmarks.view';
+const BOOKMARKS_LIST_FOLDER_KEY = 'selfserver.bookmarks.listFolderId';
 
 /**
  * 站点图标。服务端对未缓存的图标是「后台抓取 + 立即 404」的，所以首帧拿不到图
@@ -51,6 +52,12 @@ class BookmarksManager {
             this.bookmarkView = localStorage.getItem(BOOKMARKS_VIEW_KEY) === 'list' ? 'list' : 'grid';
         } catch (e) {
             this.bookmarkView = 'grid';
+        }
+        try {
+            const savedFolder = localStorage.getItem(BOOKMARKS_LIST_FOLDER_KEY);
+            if (savedFolder) this.listFolderId = parseInt(savedFolder, 10) || null;
+        } catch (e) {
+            this.listFolderId = null;
         }
         this._syncViewButton();
         this.render();
@@ -157,6 +164,16 @@ class BookmarksManager {
         btn.removeAttribute('title');
     }
 
+    _persistListFolder() {
+        try {
+            if (this.listFolderId != null) {
+                localStorage.setItem(BOOKMARKS_LIST_FOLDER_KEY, String(this.listFolderId));
+            } else {
+                localStorage.removeItem(BOOKMARKS_LIST_FOLDER_KEY);
+            }
+        } catch (e) { /* ignore */ }
+    }
+
     /** 列表视图：左栏文件夹树，右栏所选文件夹内的书签。 */
     renderListView() {
         // 容器在 JS 里兜底创建：组件 HTML 可能被浏览器缓存成旧版（没有这段结构），
@@ -204,6 +221,7 @@ class BookmarksManager {
                             + `<span class="bookmark-nav-name">${this.app.escapeHtml(folder.name)}</span>`;
                         item.onclick = () => {
                             this.listFolderId = folder.id;
+                            this._persistListFolder();
                             this.renderListView();
                         };
                         if (this.editingBookmarks) {
@@ -244,7 +262,7 @@ class BookmarksManager {
         const rootItem = document.createElement('div');
         rootItem.className = 'bookmark-nav-item' + (this.listFolderId === mainId ? ' is-active' : '');
         rootItem.innerHTML = '<span class="bookmark-nav-icon">🔖</span><span class="bookmark-nav-name">书签</span>';
-        rootItem.onclick = () => { this.listFolderId = mainId; this.renderListView(); };
+        rootItem.onclick = () => { this.listFolderId = mainId; this._persistListFolder(); this.renderListView(); };
         nav.appendChild(rootItem);
         buildNav(mainId, 0);
 
