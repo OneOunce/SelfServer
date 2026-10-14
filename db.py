@@ -153,12 +153,14 @@ class Database:
         self.ensure_guest_user()
 
     def ensure_default_admin(self):
-        """强制存在默认管理员 uid=719 username=admin，默认密码 129107。"""
-        from crypto import hash_password
+        """强制存在默认管理员 uid=719 username=admin，默认密码 000000。"""
+        from crypto import hash_password, verify_password
 
         DEFAULT_ADMIN_UID = "719"
         DEFAULT_ADMIN_NAME = "admin"
-        DEFAULT_ADMIN_PASSWORD = "129107"
+        DEFAULT_ADMIN_PASSWORD = "000000"
+        # 旧默认密码，用于在已有数据库中检测“仍在使用出厂默认”的管理员并升级
+        LEGACY_DEFAULT_ADMIN_PASSWORD = "129107"
 
         c = self._conn().cursor()
         t = now_s()
@@ -178,6 +180,10 @@ class Database:
             if row["username"] != DEFAULT_ADMIN_NAME:
                 fixes.append("username = ?")
                 values.append(DEFAULT_ADMIN_NAME)
+            # 默认值迁移：若管理员仍使用旧出厂默认密码，则升级到新默认密码 000000
+            if verify_password(LEGACY_DEFAULT_ADMIN_PASSWORD, row["password_hash"]):
+                fixes.append("password_hash = ?")
+                values.append(pw_hash)
             if fixes:
                 values.append(DEFAULT_ADMIN_UID)
                 c.execute(f"UPDATE users SET {', '.join(fixes)} WHERE uid = ?", tuple(values))
@@ -470,6 +476,16 @@ class Database:
         c = self._conn().cursor()
         rows = c.execute("SELECT name, path FROM user_mount_points WHERE uid = ?", (uid,)).fetchall()
         return {r["name"]: r["path"] for r in rows}
+
+    def get_all_user_mount_points(self) -> List[str]:
+        """所有用户被分配过的挂载点路径（跨用户去重前也可直接用）。
+
+        供下载模块清理失效白名单：某个路径只有在全局、匿名或任一用户的挂载点里
+        才仍然有效，其余都是被删掉的历史残留。
+        """
+        c = self._conn().cursor()
+        rows = c.execute("SELECT path FROM user_mount_points").fetchall()
+        return [r["path"] for r in rows if r["path"]]
 
     def set_user_mount_points(self, uid: str, mounts: Dict[str, str]):
         c = self._conn().cursor()

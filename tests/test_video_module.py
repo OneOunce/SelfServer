@@ -111,7 +111,7 @@ def main():
         print("1. 未登录拦截")
         check("未登录访问状态接口被拒", make_request("/video/api/status")[0] == 401)
 
-        status, _, headers = make_request("/api/login", "POST", {"uid": "admin", "password": "129107"})
+        status, _, headers = make_request("/api/login", "POST", {"uid": "admin", "password": "000000"})
         check("管理员登录成功", status == 200, f"got {status}")
         cookie = extract_cookie(headers)
         check("未登录启动被拒", make_request("/video/api/start", "POST", {}, cookie="")[0] == 401)

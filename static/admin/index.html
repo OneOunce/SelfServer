@@ -33,6 +33,22 @@
             </div>
 
             <div class="admin-section">
+                <h2>账户设置</h2>
+                <p class="admin-hint">修改当前登录管理员（<span id="admin-uid-display">-</span>）的登录密码，需先验证旧密码。</p>
+                <div class="admin-pwd-form">
+                    <label>旧密码</label>
+                    <input type="password" id="adm-old-password" placeholder="请输入当前密码">
+                    <label>新密码</label>
+                    <input type="password" id="adm-new-password" minlength="6" placeholder="至少 6 位">
+                    <label>确认新密码</label>
+                    <input type="password" id="adm-new-password2" minlength="6" placeholder="再次输入新密码">
+                    <div class="admin-actions">
+                        <button id="btn-change-admin-password" type="button">修改密码</button>
+                    </div>
+                </div>
+            </div>
+
+            <div class="admin-section">
                 <h2>全局挂载点</h2>
                 <div id="global-mounts-list" class="admin-mount-list">加载中...</div>
             </div>
@@ -41,11 +57,52 @@
 
     <script src="admin.js"></script>
     <script>
+        let currentAdminUid = null;
+
         async function init() {
             if (!await checkAdmin()) return;
             renderAdminNav();
             setNavActive('nav-overview');
+            const me = await AAPI.get('/api/me');
+            if (me.success && me.user) {
+                currentAdminUid = me.user.uid;
+                document.getElementById('admin-uid-display').textContent = me.user.uid;
+            }
+            document.getElementById('btn-change-admin-password').onclick = changeAdminPassword;
             await loadStats();
+        }
+
+        async function changeAdminPassword() {
+            if (!currentAdminUid) {
+                alert('未获取到当前管理员信息，请刷新页面');
+                return;
+            }
+            const oldPassword = document.getElementById('adm-old-password').value;
+            const newPassword = document.getElementById('adm-new-password').value;
+            const newPassword2 = document.getElementById('adm-new-password2').value;
+            if (!oldPassword) {
+                alert('请输入旧密码');
+                return;
+            }
+            if (newPassword !== newPassword2) {
+                alert('两次输入的新密码不一致');
+                return;
+            }
+            if (newPassword.length < 6) {
+                alert('新密码至少 6 位');
+                return;
+            }
+            const data = await AAPI.put(`/api/users/${encodeURIComponent(currentAdminUid)}/password`, { old_password: oldPassword, new_password: newPassword });
+            if (data.success) {
+                alert(data.message || '密码已修改，请重新登录');
+                document.getElementById('adm-old-password').value = '';
+                document.getElementById('adm-new-password').value = '';
+                document.getElementById('adm-new-password2').value = '';
+                await AAPI.post('/api/logout');
+                window.location.href = '/';
+            } else {
+                alert(data.error || '修改失败');
+            }
         }
 
         async function loadStats() {
