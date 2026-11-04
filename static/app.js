@@ -106,7 +106,6 @@ const app = {
             this.loadComponent('search-component', '/static/components/search.html'),
             this.loadComponent('bookmarks-component', '/static/components/bookmarks.html'),
             this.loadComponent('resources-component', '/static/components/resources.html'),
-            this.loadComponent('video-component', '/static/components/video.html'),
             this.loadComponent('editor-component', '/static/components/editor.html'),
             this.loadComponent('posts-component', '/static/components/posts.html'),
         ]);
@@ -565,7 +564,6 @@ const app = {
             { id: 'moments', name: '动态', icon: '📝', views: ['editor-component', 'posts-component'] },
             { id: 'bookmarks', name: '书签', icon: '🔖', views: ['bookmarks-component'] },
             { id: 'resources', name: '资源', icon: '📁', views: ['resources-component'] },
-            { id: 'video', name: '下载视频', icon: '⬇️', views: ['video-component'], hidden: guest },
         ];
         return list.filter(m => !m.hidden);
     },
@@ -593,11 +591,6 @@ const app = {
             el.hidden = !active.has(el.id);
         });
 
-        // 后台模块停掉轮询与内嵌页面，前台模块才恢复
-        if (window.VideoModule) {
-            if (previous === 'video') window.VideoModule.deactivate();
-            if (target.id === 'video') window.VideoModule.activate();
-        }
         try { localStorage.setItem(this._prefKey(MODULE_KEY), target.id); } catch (e) { /* 隐私模式下忽略 */ }
         this.renderModuleGrid();
     },

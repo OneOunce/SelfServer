@@ -3,7 +3,6 @@ import cgi
 import datetime
 import hashlib
 import html
-import http.client
 import json
 import mimetypes
 import os
@@ -47,7 +46,6 @@ from everything_handler import (
     search_files,
 )
 from utils import json_dumps, now_ms, sanitize_uid
-from video_module import VideoDownloaderManager
 import clipboard
 import favicon
 import video_stream
@@ -289,7 +287,6 @@ class AppContext:
         self.favicon_dir = config.data_dir / "favicons"
         self.favicon_dir.mkdir(parents=True, exist_ok=True)
         self.started_at = datetime.datetime.now()
-        self.video = VideoDownloaderManager(self)
         # 抖音模式播放卡顿 mp4 时，按需在这里生成 faststart 缓存副本（原文件不动）
         video_stream.configure_cache_dir(
             str(config.data_dir / video_stream.STREAM_CACHE_DIRNAME)
@@ -526,16 +523,6 @@ class Handler(BaseHTTPRequestHandler):
                 self.api_get_user(path[len("/api/users/"):])
             elif path.startswith("/everything/"):
                 self.handle_everything(path, parsed.query)
-            elif path.startswith("/video/embed"):
-                self.handle_video_embed(path, parsed.query)
-            elif path.startswith("/video/api/"):
-                self.handle_video_api(path, parsed.query)
-            elif path == "/video" or path == "/video/":
-                # 视频下载现在是主页里的一个模块，旧地址只做兼容跳转
-                self.send_response(302)
-                self.send_header("Location", "/")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
             elif path.startswith("/admin/"):
                 self.handle_admin(path, parsed.query)
             else:
@@ -603,16 +590,6 @@ class Handler(BaseHTTPRequestHandler):
                 self.api_backup_user_data()
             elif path == "/everything/api/upload":
                 self.api_everything_upload()
-            elif path.startswith("/video/embed"):
-                self.handle_video_embed(path, parsed.query)
-            elif path == "/video/api/start":
-                self.api_video_start()
-            elif path == "/video/api/stop":
-                self.api_video_stop()
-            elif path == "/video/api/directory":
-                self.api_video_directory()
-            elif path == "/video/api/relay":
-                self.api_video_relay()
             elif path.startswith("/admin/api/users/"):
                 rest = path[len("/admin/api/users/"):]
                 if "/" in rest:
@@ -2555,199 +2532,7 @@ class Handler(BaseHTTPRequestHandler):
                 uploaded.append({"name": dest.name, "path": str(dest)})
         self._send_json(200, {"success": True, "uploaded": uploaded}, self._extra_headers() or None)
 
-    # --- 视频下载模块（可拆卸，缺失时全部降级） ---
-
-    def _video_user(self) -> Optional[dict]:
-        """视频下载模块的所有接口都要求真实登录用户，游客与未登录一律拒绝。"""
-        user = self._require_user()
-        if not user or user.get("is_guest"):
-            return None
-        return user
-
-    # --- 内嵌视频下载器的反向代理 ---
-    # 下载器是独立的明文 http 服务，https 主页里直接 iframe 会被浏览器按混合内容拦掉
-    # （内嵌区域空白/报错）。这里把 /video/embed/... 转发到 127.0.0.1:<下载器端口>/...，
-    # 让 iframe 与主页同源：既避开混合内容限制，也复用主页那张证书，不必给下载器单独配 TLS。
-    VIDEO_EMBED_PREFIX = "/video/embed"
-
-    def _video_embed_port(self) -> Optional[int]:
-        """取当前下载器端口。宿主启动的实例直接用缓存，外部实例才探测（结果缓存 5 秒）。"""
-        video = getattr(self.app, "video", None)
-        if video is None:
-            return None
-        port = getattr(video, "_owned_port", None)
-        if port:
-            return int(port)
-        cached = getattr(self.app, "_video_embed_port_cache", None)
-        now = time.time()
-        if cached and now - cached[0] < 5:
-            return cached[1]
-        found = video.find_running_port()
-        port = int(found[0]) if found else None
-        self.app._video_embed_port_cache = (now, port)
-        return port
-
-    def handle_video_embed(self, path: str, query: str):
-        """把 /video/embed/... 同源转发给本机的视频下载器进程。"""
-        port = self._video_embed_port()
-        if not port:
-            self._send_error(503, "视频下载服务未运行，请先在主页「下载视频」里启动它")
-            return
-        target = path[len(self.VIDEO_EMBED_PREFIX):] or "/"
-        if not target.startswith("/"):
-            target = "/" + target
-        if query:
-            target += "?" + query
-
-        length = int(self.headers.get("Content-Length", 0) or 0)
-        body = self.rfile.read(length) if length > 0 else None
-        headers = {}
-        for name in ("Content-Type", "Accept", "X-Video-Downloader-Token"):
-            value = self.headers.get(name)
-            if value:
-                headers[name] = value
-        if body is not None:
-            headers["Content-Length"] = str(len(body))
-
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
-        try:
-            conn.request(self.command, target, body=body, headers=headers)
-            response = conn.getresponse()
-            status = response.status
-            response_headers = response.getheaders()
-            data = response.read()
-        except Exception as e:
-            self._send_error(502, f"无法连接视频下载服务：{e}")
-            return
-        finally:
-            conn.close()
-
-        self.send_response(status)
-        for name, value in response_headers:
-            # 长度与连接由本层重算，避免与 keep-alive / 分块编码冲突
-            if name.lower() in ("content-length", "transfer-encoding", "connection"):
-                continue
-            self.send_header(name, value)
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(data)
-
-    def handle_video_api(self, path: str, query: str):
-        """视频下载模块的接口。界面本身是主页里的组件，这里只提供数据。"""
-        user = self._video_user()
-        if not user:
-            self._send_error(401, "未登录")
-            return
-        if path == "/video/api/status":
-            # 状态查询只读：config.json 由所有用户与运行中实例共享，
-            # 在轮询里写盘会让多用户互相覆盖并产生每秒级磁盘写入。
-            state = self.app.video.status(self._get_mount_points_for_user(user))
-            state["success"] = True
-            # 状态随挂载点配置实时变化，禁止缓存，避免删掉挂载点后仍显示旧值
-            self._send_json(200, state, (self._extra_headers() or []) + [("Cache-Control", "no-store")])
-        else:
-            self.send_error(404)
-
-    def api_video_start(self):
-        user = self._video_user()
-        if not user:
-            self._send_error(401, "未登录")
-            return
-        result = self.app.video.start(self._get_mount_points_for_user(user), self._all_known_mount_paths())
-        self._send_json(200 if result.get("ok") else 500, {"success": bool(result.get("ok")), **result},
-                        self._extra_headers() or None)
-
-    def api_video_stop(self):
-        if not self._video_user():
-            self._send_error(401, "未登录")
-            return
-        result = self.app.video.stop()
-        self._send_json(200 if result.get("ok") else 409, {"success": bool(result.get("ok")), **result},
-                        self._extra_headers() or None)
-
-    def api_video_relay(self):
-        """把下载完成的文件从模块临时目录搬到目标目录。
-
-        本机有一条按路径划界的策略：位于 SelfServer 项目目录内的可执行文件
-        不能写用户数据目录（Downloads 等），而同一份二进制换个位置就能写。
-        因此模块先把文件落在项目盘内的临时目录，再由宿主（宿主身份的进程不受
-        该限制）代为搬运。严格校验两侧路径，避免被当成任意文件读写接口。
-        """
-        # 令牌先行。模块是独立进程，调用本接口时不会携带宿主会话 Cookie，
-        # 早前先查会话 → 搬运必然 401「未登录」，表现为「视频已完整下载却搬不进目录」，
-        # 而文件被留在模块临时目录里。调用方身份改由令牌保证：它在宿主启动时随机生成、
-        # 只通过环境变量注入模块进程，路径边界照旧逐项校验。
-        token = self.headers.get("X-Relay-Token") or ""
-        if not token or not secrets.compare_digest(token, self.app.video.relay_token):
-            self._send_error(403, "搬运令牌无效")
-            return
-        user = self._video_user()
-        # 浏览器直连（带会话）按该用户的挂载点判定；模块搬运（无会话）退化为
-        # 「目标必须落在任一已配置挂载点内」，避免普通用户独有的挂载点被误拒。
-        if user:
-            mounts = self._get_mount_points_for_user(user)
-        else:
-            mounts = {p: p for p in self._all_known_mount_paths()}
-        data = self._read_json()
-        source = str(data.get("source") or "").strip()
-        target = str(data.get("target") or "").strip()
-        if not source or not target:
-            self._send_error(400, "source 与 target 必填")
-            return
-        # 源：必须是模块临时目录下的文件
-        temp_root = (self.app.video.module_dir / "bin" / ".tmp").resolve()
-        uploads_root = None
-        try:
-            uploads_root = (self.app.video.project_dir / "upload").resolve()
-        except OSError:
-            uploads_root = None
-        try:
-            src = Path(source).resolve()
-        except OSError:
-            self._send_error(400, "source 非法")
-            return
-        if not src.is_file() or not (self._is_under(src, temp_root) or (uploads_root and self._is_under(src, uploads_root))):
-            self._send_error(403, "source 不在允许搬运的目录内")
-            return
-        # 目标：必须在可见挂载点内（无会话时按全部已知挂载点，见上）
-        if not is_path_safe(target, mounts):
-            self._send_error(403, "该目录不在你可见的挂载点范围内")
-            return
-        dst = Path(target)
-        try:
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            if dst.exists():
-                dst.unlink()
-            shutil.move(str(src), str(dst))
-        except OSError as e:
-            self._send_error(500, "搬运失败：%s" % e)
-            return
-        self._send_json(200, {"success": True, "path": str(dst)})
-
-    @staticmethod
-    def _is_under(path: Path, root: Path) -> bool:
-        try:
-            path.relative_to(root)
-            return True
-        except ValueError:
-            return False
-
-    def api_video_directory(self):
-        user = self._video_user()
-        if not user:
-            self._send_error(401, "未登录")
-            return
-        mount_points = self._get_mount_points_for_user(user)
-        data = self._read_json()
-        path = str(data.get("path") or "").strip()
-        if path and not is_path_safe(path, mount_points):
-            self._send_error(403, "该目录不在你可见的挂载点范围内")
-            return
-        result = self.app.video.set_download_dir(path, mount_points, self._all_known_mount_paths())
-        self._send_json(200 if result.get("ok") else 400, {"success": bool(result.get("ok")), **result},
-                        self._extra_headers() or None)
-
+    
     def handle_admin(self, path: str, query: str):
         admin = require_admin(self.app.db, self.headers.get("Cookie"))
         if not admin:

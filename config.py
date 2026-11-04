@@ -41,9 +41,7 @@ DEFAULT_CONFIG = {
         "window_geometry": "",
         "window_maximized": "false",
     },
-    "video_download": {
-        "enabled": "false",
-    },
+
 }
 
 
@@ -192,16 +190,6 @@ class Config:
 
     def set_anonymous_mount_points(self, mount_points: Dict[str, str]):
         self.set("anonymous", "mount_points", json.dumps(mount_points, ensure_ascii=False))
-        self.save()
-
-    # --- video downloader module ---
-
-    def get_video_enabled(self) -> bool:
-        """视频下载模块入口是否启用。模块文件缺失时也应保持关闭状态。"""
-        return self.get("video_download", "enabled", "false").lower() in ("1", "true", "yes", "on")
-
-    def set_video_enabled(self, value: bool):
-        self.set("video_download", "enabled", "true" if value else "false")
         self.save()
 
     def change_data_dir(self, new_dir: Path, migrate: bool = False):

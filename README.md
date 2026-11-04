@@ -42,7 +42,6 @@
 - **会话管理**：服务端 SQLite 会话表 + HttpOnly / SameSite=Lax Cookie。
 - **自动打开浏览器**：启动服务后自动打开主页。
 - **开机自启支持**：Windows 通过生成 `.vbs` 脚本放入启动目录实现。
-- **可拆卸的视频下载模块**：内置开源下载器 [video-downloader](https://github.com/Lyee0011/leetools)（MIT），在 `/video/` 页面内直接使用其界面，支持一键启停；模块目录可整体删除，不影响其余功能。
 - **多平台部署**：提供 Windows、Linux/macOS、Android Termux、Docker、systemd 的部署示例。
 
 ---
@@ -175,7 +174,6 @@ https_key = key.pem
 
 - 启用后**同一个地址用 http 访问会自动 301 跳到 https**（同一端口会先探测协议：TLS 握手走加密，明文请求只回一个跳转），因此旧书签不会失效；
 - 反过来，**未启用 HTTPS 时用 `https://` 访问会直接报 `ERR_SSL_PROTOCOL_ERROR`**。这是协议不匹配（明文服务无法完成 TLS 握手）而不是服务故障，也**不可能**让它自动降级到 http——TLS 握手发生在 HTTP 之前，服务端没有证书就发不出任何 HTTP 响应；改用 `http://` 访问即可；
-- 内嵌的视频下载器是明文 http 服务，https 页面在非本机地址下无法嵌入它（浏览器阻止混合内容），模块内会给出提示，可点「新标签页打开」直接访问。
 
 ---
 
@@ -409,49 +407,16 @@ phs/
 ├── server.py            # HTTP 路由与 API
 ├── gui.py               # tkinter GUI
 ├── utils.py             # 通用工具函数
-├── video_module/        # 视频下载模块的适配层（纯标准库进程管理）
-│   └── manager.py       # 端口探测、就绪检测、启停、日志、目录白名单
-├── video-downloader/    # 可拆卸的视频下载模块本体（Node，可整体删除）
 ├── static/              # 前端静态资源
 │   ├── index.html
 │   ├── style.css
-│   ├── app.js
-│   └── video/           # 视频下载页（外壳 + 内嵌下载器界面）
+│   └── app.js
 ├── data/                # 运行时数据（配置、数据库、上传图片）
-├── deploy/              # 部署文件
-│   ├── Dockerfile
-│   ├── phs.service
-│   └── phs.desktop
-├── tests/               # 测试用例
-│   ├── test_crypto.py
-│   ├── test_db.py
-│   ├── test_auth.py
-│   ├── test_server.py
-│   └── test_video_module.py
 └── docs/                # 设计文档与实现计划
     └── superpowers/
         ├── specs/
         └── plans/
 ```
-
-## 视频下载模块
-
-内置一个可整体删除的独立模块 [`video-downloader/`](video-downloader/)（上游 MIT 许可），
-在其自带界面中下载视频，下载完成的文件直接落到你已有的文件挂载点里，可在「资源」页在线播放。
-
-- **入口**：主页头像左侧的模块目录按钮 → 「下载视频」。它是主页的一个模块，不跳转新页面。
-- **两种启动方式**：在模块里点「启动服务」，或自己双击模块目录下的 `视频下载器-Windows.bat`。
-  两种方式都可用，模块会自动探测并显示当前状态与端口。
-- **首次使用**：先运行一次模块自带的 `视频下载器-Windows.bat`，它会下载约 135 MB 的运行组件
-  （Node.js / FFmpeg / yt-dlp）到模块目录内。这些组件不进入本项目依赖，也不会被 git 提交。
-- **目录受限于你的挂载点**：下载目录只能从已分配的挂载点中选择，模块自带的目录选择器同样受此限制。
-- **平台**：模块是 Windows 10/11 x64 独占，其他系统会在模块里明确提示不可用，其余功能不受影响。
-- **安全**：仅已登录用户可用，游客看不到该模块，接口也一律拒绝。
-
-删除 `video-downloader/` 目录、去掉 `server.py` 中 `/video/api/` 的三处分发与 `static/app.js` 里模块列表的
-一行，即可完全移除本功能。
-
-相对上游的改动记录在 [video-downloader/CHANGES-selfserver.md](video-downloader/CHANGES-selfserver.md)。
 
 ## 主页模块
 
@@ -462,7 +427,6 @@ phs/
 | 动态 | 发布动态与动态列表（默认模块） |
 | 书签 | 可展开书签栏 |
 | 资源 | 挂载目录的浏览、预览与上传 |
-| 下载视频 | 内嵌的视频下载模块（仅登录用户可见） |
 
 面板行为：
 
