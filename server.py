@@ -2447,17 +2447,20 @@ class Handler(BaseHTTPRequestHandler):
         return mime, file_path
 
     def api_everything_stream_prepare(self, query: str):
-        """按需生成 faststart 缓存副本并回报进度，原视频不会被修改。
+        """查询 faststart 副本状态；仅当 start=1 时才启动转码。
 
-        前端轮询此接口：state 为 ready / not_needed 时改播 stream_view，
-        为 unavailable / error 时直接回退播放原文件。
+        前端首次播放只查询（不带 start）：命中缓存就播副本，否则先播原文件；
+        只有原视频一直无法开播时才带 start=1 再请求，服务端这才做扩展名
+        校验并启动后台 remux。原视频始终不会被修改。
         """
         resolved = self._resolve_stream_target(query)
         if resolved is None:
             return
         _mime, file_path = resolved
+        params = urllib.parse.parse_qs(query)
+        start = params.get("start", [""])[0].lower() in ("1", "true", "yes", "on")
         try:
-            status = video_stream.prepare_stream(file_path)
+            status = video_stream.prepare_stream(file_path, start=start)
         except Exception as e:
             status = {"state": video_stream.STATE_ERROR, "progress": 0, "error": str(e)}
         status["success"] = True

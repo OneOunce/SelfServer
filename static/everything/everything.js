@@ -128,7 +128,13 @@ function buildFileHref(item, currentMount) {
     if (isImage(name)) {
         return `image_viewer.html?path=${path}`;
     }
-    if (isVideo(name) || isAudio(name) || isPdf(name) || isText(name)) {
+    if (isVideo(name)) {
+        // 视频统一进抖音模式播放器：带 file 参数表示只播该文件，
+        // 播完再显示同目录的上一条 / 下一条按钮。
+        const from = encodeURIComponent(window.location.href);
+        return `douyin.html?file=${path}&from=${from}`;
+    }
+    if (isAudio(name) || isPdf(name) || isText(name)) {
         return `/everything/api/view?path=${path}`;
     }
     if (isMhtml(name)) {

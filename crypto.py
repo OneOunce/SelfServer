@@ -9,6 +9,7 @@ import hmac
 import os
 import secrets
 import struct
+from typing import Optional
 
 
 PASSWORD_ITERATIONS = 600_000
@@ -82,7 +83,7 @@ def sign_cookie(value: str, secret: bytes) -> str:
     return f"{value}|{sig}"
 
 
-def verify_cookie(signed: str, secret: bytes) -> str | None:
+def verify_cookie(signed: str, secret: bytes) -> Optional[str]:
     if "|" not in signed:
         return None
     value, sig = signed.rsplit("|", 1)

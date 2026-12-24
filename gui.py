@@ -271,6 +271,8 @@ class _WindowsTrayIcon:
             nid.hIcon = self._hicon
             nid.szTip = self.tooltip[:128]
             if not ctypes.windll.shell32.Shell_NotifyIconW(self.NIM_ADD, ctypes.byref(nid)):
+                # 托盘没加上就通知 GUI 恢复窗口，避免隐藏后无法再打开
+                self._queue.put(("tray_error", "Shell_NotifyIconW(NIM_ADD) 失败"))
                 return
             msg = self.MSG()
             while self._running:
@@ -281,7 +283,13 @@ class _WindowsTrayIcon:
                     ctypes.windll.user32.DispatchMessageW(ctypes.byref(msg))
                 time.sleep(0.05)
         except Exception as e:
-            print(f"Tray icon error: {e}")
+            # pythonw 启动时 sys.stdout 为 None，print 本身会抛异常；
+            # 必须先入队，让主线程恢复窗口并提示用户。
+            self._queue.put(("tray_error", str(e)))
+            try:
+                print(f"Tray icon error: {e}")
+            except Exception:
+                pass
         finally:
             self._destroy_icon()
 
@@ -314,6 +322,102 @@ class _WindowsTrayIcon:
         self._running = True
         self._thread = threading.Thread(target=self._message_loop, daemon=True)
         self._thread.start()
+
+
+_TRAY_WIN32_CONFIGURED = False
+
+
+def _configure_tray_win32():
+    """为托盘实现用到的 Win32 API 显式声明参数/返回类型。
+
+    ctypes 默认把所有整数参数按 32 位 c_int 转换。64 位 Windows 上 HWND/HMENU/
+    HANDLE 这类句柄经常大于 2^31：若不给 DefWindowProcW、CreateWindowExW、
+    TrackPopupMenu 等声明 argtypes，调用时会抛 "OverflowError: int too long to
+    convert"。窗口过程在 CreateWindowExW 期间收到 WM_NCCREATE，其 lParam 正是一个
+    大指针；回调一旦抛异常，CreateWindowExW 直接失败，后面的
+    Shell_NotifyIconW(NIM_ADD) 根本不会执行——于是窗口被 withdraw() 隐藏后
+    没有任何托盘图标可以用来恢复，只能靠任务管理器结束进程。
+    """
+    global _TRAY_WIN32_CONFIGURED
+    if _TRAY_WIN32_CONFIGURED or sys.platform != "win32":
+        return
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    shell32 = ctypes.windll.shell32
+
+    # 窗口过程与消息循环
+    user32.DefWindowProcW.argtypes = [
+        wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+    ]
+    user32.DefWindowProcW.restype = wintypes.LPARAM  # LRESULT 与 LONG_PTR/LPARAM 等宽
+    user32.RegisterClassW.argtypes = [ctypes.POINTER(_WindowsTrayIcon.WNDCLASSW)]
+    user32.RegisterClassW.restype = wintypes.ATOM
+    user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+    ]
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+    user32.UnregisterClassW.restype = wintypes.BOOL
+    user32.PeekMessageW.argtypes = [
+        ctypes.POINTER(_WindowsTrayIcon.MSG), wintypes.HWND,
+        wintypes.UINT, wintypes.UINT, wintypes.UINT,
+    ]
+    user32.PeekMessageW.restype = wintypes.BOOL
+    user32.TranslateMessage.argtypes = [ctypes.POINTER(_WindowsTrayIcon.MSG)]
+    user32.TranslateMessage.restype = wintypes.BOOL
+    user32.DispatchMessageW.argtypes = [ctypes.POINTER(_WindowsTrayIcon.MSG)]
+    user32.DispatchMessageW.restype = wintypes.LPARAM
+    user32.PostMessageW.argtypes = [
+        wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+    ]
+    user32.PostMessageW.restype = wintypes.BOOL
+
+    # 图标句柄
+    kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+    user32.LoadImageW.argtypes = [
+        wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+        ctypes.c_int, ctypes.c_int, wintypes.UINT,
+    ]
+    user32.LoadImageW.restype = wintypes.HANDLE
+    user32.LoadIconW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
+    user32.LoadIconW.restype = wintypes.HICON
+    user32.DestroyIcon.argtypes = [wintypes.HICON]
+    user32.DestroyIcon.restype = wintypes.BOOL
+    user32.DestroyWindow.argtypes = [wintypes.HWND]
+    user32.DestroyWindow.restype = wintypes.BOOL
+
+    # 右键菜单
+    user32.CreatePopupMenu.argtypes = []
+    user32.CreatePopupMenu.restype = wintypes.HMENU
+    user32.AppendMenuW.argtypes = [
+        wintypes.HMENU, wintypes.UINT, wintypes.WPARAM, wintypes.LPCWSTR
+    ]
+    user32.AppendMenuW.restype = wintypes.BOOL
+    user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    user32.GetCursorPos.restype = wintypes.BOOL
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+    user32.TrackPopupMenu.argtypes = [
+        wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int,
+        wintypes.UINT, wintypes.HWND, ctypes.c_void_p,
+    ]
+    user32.TrackPopupMenu.restype = wintypes.BOOL
+    user32.DestroyMenu.argtypes = [wintypes.HMENU]
+    user32.DestroyMenu.restype = wintypes.BOOL
+
+    # 托盘图标
+    shell32.Shell_NotifyIconW.argtypes = [
+        wintypes.DWORD, ctypes.POINTER(_WindowsTrayIcon.NOTIFYICONDATAW)
+    ]
+    shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+
+    _TRAY_WIN32_CONFIGURED = True
+
+
+_configure_tray_win32()
 
 
 def _get_local_ips() -> List[str]:
@@ -598,6 +702,14 @@ class GUI:
                     self.restore_from_tray()
                 elif cmd[0] == "exit":
                     self.exit_from_tray()
+                elif cmd[0] == "tray_error":
+                    # 托盘创建失败时窗口可能已经被 withdraw，先恢复再提示
+                    self.restore_from_tray()
+                    messagebox.showwarning(
+                        "托盘图标不可用",
+                        "无法创建系统托盘图标，主窗口已恢复显示。\n"
+                        f"原因：{cmd[1] if len(cmd) > 1 else '未知错误'}",
+                    )
         except queue.Empty:
             pass
         self.root.after(100, self._poll_tray_queue)

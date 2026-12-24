@@ -37,23 +37,31 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-
     padding-bottom: 90px;
 }
 
-.zone-left {
+/* 中央区域铺满整屏做兜底，左右区域叠加在其上层只占两侧边缘。
+   之前中央是 left:15%; right:15%，而左右各自 max-width:120px，
+   两者约束会打架：宽屏上 .zone-left 实际只占 120px，中央却从 15% 才开始，
+   中间那一段（120px ~ 15% 之间）不属于任何区域，点上去完全无反应。
+   实测 1920px 宽屏两侧合计约有 336px 宽的点击盲区。 */
+.zone-center {
     left: 0;
-    width: 15%;
-    min-width: 60px;
-    max-width: 120px;
+    right: 0;
+    z-index: 9;
 }
 
-.zone-center {
-    left: 15%;
-    right: 15%;
+.zone-left {
+    left: 0;
+    width: 12%;
+    min-width: 60px;
+    max-width: 120px;
+    z-index: 11;
 }
 
 .zone-right {
     right: 0;
-    width: 15%;
+    width: 12%;
     min-width: 60px;
     max-width: 120px;
+    z-index: 11;
 }
 
 .zone-hint {
@@ -72,13 +80,15 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-
 
 .video-title,
 .info,
-.nav-hint {
+.nav-hint,
+.back-btn {
     transition: opacity 0.25s ease;
 }
 
 body.ui-hidden .video-title,
 body.ui-hidden .info,
-body.ui-hidden .progress-bar {
+body.ui-hidden .progress-bar,
+body.ui-hidden .back-btn {
     opacity: 0;
     pointer-events: none;
 }
@@ -87,6 +97,33 @@ body.hints-hidden .zone-hint,
 body.hints-hidden .nav-hint {
     opacity: 0;
     pointer-events: none;
+}
+
+/* 单文件模式播完后的上一条 / 下一条按钮 */
+.video-nav {
+    position: fixed;
+    bottom: 56px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 130;
+    display: flex;
+    gap: 20px;
+}
+.video-nav.hidden { display: none; }
+.video-nav-btn {
+    min-width: 92px;
+    padding: 9px 16px;
+    color: #fff;
+    font-size: 14px;
+    background: rgba(0, 0, 0, 0.55);
+    border: 1px solid rgba(255, 255, 255, 0.35);
+    border-radius: 20px;
+    backdrop-filter: blur(4px);
+    cursor: pointer;
+}
+.video-nav-btn:disabled {
+    opacity: 0.35;
+    cursor: default;
 }
 
 .progress-bar {
@@ -99,6 +136,27 @@ body.hints-hidden .nav-hint {
     z-index: 120;
     transition: opacity 0.25s ease;
     box-shadow: 0 -1px 4px rgba(0, 0, 0, 0.4);
+    /* 视觉只有 5px 高，直接点很难命中：用伪元素把触摸热区上下各扩 14px，
+       外观不变但好点得多。touch-action 禁用浏览器默认手势，
+       否则移动端拖动进度条会触发页面滚动。 */
+    touch-action: none;
+    cursor: pointer;
+    user-select: none;
+    -webkit-user-select: none;
+}
+.progress-bar::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: -14px;
+    bottom: -14px;
+}
+
+/* 拖动/.Click progress bar期间禁用宽度过渡：高亮必须严格跟随手指，
+   否则 0.15s 的 transition 会让高亮明显滞后于指针，看着像"位置对不上". */
+.progress-bar.scrubbing .progress-fill {
+    transition: none;
 }
 
 .progress-fill {
@@ -178,6 +236,42 @@ body.hints-hidden .nav-hint {
     font-size: 14px;
     z-index: 50;
     pointer-events: none;
+}
+.optimize {
+    position: fixed;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    width: 74vw;
+    max-width: 340px;
+    z-index: 60;
+    text-align: center;
+    pointer-events: none;
+}
+.optimize.hidden { display: none; }
+.optimize-text {
+    color: #fff;
+    font-size: 14px;
+    margin-bottom: 12px;
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+}
+.optimize-track {
+    height: 4px;
+    border-radius: 2px;
+    background: rgba(255, 255, 255, 0.25);
+    overflow: hidden;
+}
+.optimize-fill {
+    height: 100%;
+    width: 0;
+    background: #fff;
+    transition: width 0.25s ease;
+}
+.optimize-note {
+    margin-top: 10px;
+    color: rgba(255, 255, 255, 0.45);
+    font-size: 11px;
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
 }
 .error {
     position: fixed;

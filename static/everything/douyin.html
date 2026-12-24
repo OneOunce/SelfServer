@@ -5,7 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title>抖音模式 - 资源</title>
     <link rel="icon" href="/static/favicon.ico">
-    <link rel="stylesheet" href="/static/everything/douyin.css">
+    <!-- 带版本参数：改动 douyin.js / douyin.css 后递增，
+         否则浏览器可能一直复用旧缓存，改了也看不到效果 -->
+    <link rel="stylesheet" href="/static/everything/douyin.css?v=20261203d">
 </head>
 <body>
     <div class="header-controls">
@@ -14,31 +16,44 @@
     </div>
 
     <div class="video-container" id="video-container">
-        <video id="video-player" playsinline preload="metadata"></video>
+        <!-- preload="auto"：切换视频后立即开始拉流，不等播放指令 -->
+        <video id="video-player" playsinline preload="auto"></video>
 
         <!-- Gesture zones -->
         <div class="touch-zone zone-left" data-zone="left">
             <div class="zone-hint">单击 -5s<br>双击 -1min</div>
         </div>
         <div class="touch-zone zone-center" data-zone="center">
-            <div class="zone-hint center-hint">单击 隐藏 / 显示<br>双击 播放 / 暂停<br>上下点击 切换视频</div>
+            <div class="zone-hint center-hint">单击 隐藏 / 显示<br>双击 播放 / 暂停</div>
         </div>
         <div class="touch-zone zone-right" data-zone="right">
             <div class="zone-hint">单击 +5s<br>双击 +1min</div>
         </div>
     </div>
 
-    <div class="progress-bar" id="progress-bar">
-        <div class="progress-fill" id="progress-fill"></div>
+    <!-- 从资源列表点开单个视频时，播完才显示同目录的上一条 / 下一条 -->
+    <div class="video-nav hidden" id="video-nav">
+        <button class="video-nav-btn" id="prev-video-btn">‹ 上一条</button>
+        <button class="video-nav-btn" id="next-video-btn">下一条 ›</button>
     </div>
 
+    <div class="progress-bar" id="progress-bar">
+            <div class="progress-fill" id="progress-fill"></div>
+        </div>
+
     <div class="loading" id="loading">加载中...</div>
+    <!-- moov 在文件尾部的 mp4 会在此显示「正在生成可播副本」，原视频不会被改动 -->
+    <div class="optimize hidden" id="optimize">
+        <div class="optimize-text" id="optimize-text">正在生成优化播放副本...</div>
+        <div class="optimize-track"><div class="optimize-fill" id="optimize-fill"></div></div>
+        <div class="optimize-note">原视频不会被修改，生成后可反复秒开</div>
+    </div>
     <div class="error hidden" id="error"></div>
     <div class="info hidden" id="info"></div>
-    <div class="nav-hint">左右拖动 快进/快退 · 上下滑动或点击 切换视频 · 长按调节倍速</div>
+    <div class="nav-hint">双击中间 播放/暂停 · 双击左右侧 ±1min · 左右拖动 快进/快退 · 上下滑动 切换视频 · 长按调节倍速</div>
     <div class="douyin-toast" id="douyin-toast"></div>
 
-    <script src="everything.js"></script>
-    <script src="douyin.js"></script>
+    <script src="everything.js?v=20261203d"></script>
+    <script src="douyin.js?v=20261203d"></script>
 </body>
 </html>

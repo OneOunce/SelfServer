@@ -21,7 +21,7 @@
 
             <div class="admin-section">
                 <h2>挂载点分配</h2>
-                <p class="admin-hint">从全局挂载点池中勾选该用户可访问的挂载点。</p>
+                <p class="admin-hint">从全局挂载点池中勾选该用户可访问的挂载点；已从全局删除但仍绑定的挂载点会单独列出，保存后自动解除。</p>
                 <div id="mounts-form" class="admin-mounts-form">加载中...</div>
                 <div class="admin-actions">
                     <button id="btn-save-mounts" type="button">保存挂载点</button>
@@ -96,12 +96,18 @@
 
         function renderMountsForm() {
             const el = document.getElementById('mounts-form');
-            const entries = Object.entries(globalMounts);
-            if (entries.length === 0) {
+            const poolEntries = Object.entries(globalMounts);
+            // 已从全局挂载点删除、却仍与该用户绑定的条目：显示出来让管理员能解绑
+            const staleEntries = Object.entries(userMounts)
+                .filter(([name, path]) => globalMounts[name] !== path);
+
+            if (poolEntries.length === 0 && staleEntries.length === 0) {
                 el.innerHTML = '<div class="admin-empty">暂无全局挂载点，请通过服务端 GUI 配置。</div>';
+                document.getElementById('btn-save-mounts').onclick = saveMounts;
                 return;
             }
-            el.innerHTML = entries.map(([name, path]) => {
+
+            const poolHtml = poolEntries.map(([name, path]) => {
                 const checked = name in userMounts ? 'checked' : '';
                 return `
                     <label class="admin-mount-checkbox">
@@ -112,7 +118,24 @@
                         </span>
                     </label>
                 `;
-            }).join('');
+            });
+
+            const staleHtml = staleEntries.map(([name, path]) => `
+                <label class="admin-mount-checkbox is-stale">
+                    <input type="checkbox" name="mount-stale" value="${escapeHtml(name)}" checked disabled>
+                    <span class="mount-check-label">
+                        <strong>${escapeHtml(name)}</strong>
+                        <span class="mount-check-path">${escapeHtml(path)}</span>
+                        <span class="mount-stale-tag">已从全局挂载点删除，保存后自动解除绑定</span>
+                    </span>
+                </label>
+            `);
+
+            const staleNote = staleEntries.length
+                ? '<div class="admin-hint mount-stale-note">以下挂载点已从全局挂载点中删除，但仍与该用户绑定。灰色条目无法重新勾选，点击「保存挂载点」即解除绑定。</div>'
+                : '';
+
+            el.innerHTML = staleNote + poolHtml.join('') + staleHtml.join('');
             document.getElementById('btn-save-mounts').onclick = saveMounts;
         }
 
@@ -121,10 +144,17 @@
             document.querySelectorAll('input[name="mount"]:checked').forEach(cb => {
                 selected[cb.value] = cb.dataset.path;
             });
+            const staleCount = document.querySelectorAll('input[name="mount-stale"]').length;
             const data = await AAPI.put(`/admin/api/users/${encodeURIComponent(targetUid)}/mounts`, { mounts: selected });
             if (data.success) {
-                alert('挂载点已保存');
                 userMounts = selected;
+                const dropped = typeof data.dropped_stale === 'number' ? data.dropped_stale : staleCount;
+                if (dropped) {
+                    alert(`挂载点已保存，已解除 ${dropped} 个失效挂载点的绑定`);
+                } else {
+                    alert('挂载点已保存');
+                }
+                renderMountsForm();
             } else {
                 alert(data.error || '保存失败');
             }

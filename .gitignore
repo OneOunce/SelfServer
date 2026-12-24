@@ -20,15 +20,28 @@ docs/
 .trae/
 .obsidian/
 .workbuddy/
+.codebuddy/
+.pytest_cache/
 desktop.ini
 Thumbs.db
 
-# 隔离与禁入目录
+# 工作区临时与隔离目录
 .isolation/
 .KEEPOUT/
+.ignore/
+.uploads/
+
+# 本机生成文件与重复副本（路径绑定本机，不入库）
+SelfServer.vbs
+launcher.json
+* - 副本.*
 
 # 模块运行组件与本地配置
 video-downloader/bin/
 video-downloader/config.json
 video-downloader/dist/
 video-downloader/bin/.tmp/
+# 导出的登录凭证：等同账号密码，绝不入库
+video-downloader/cookies.txt
+# 已移除的视频下载模块遗留图标
+video-downloader.ico

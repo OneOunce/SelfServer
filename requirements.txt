@@ -1,0 +1,18 @@
+# SelfServer 依赖配置文件 (requirements.txt)
+#
+# 本项目是一个「零第三方依赖」的纯 Python 标准库个人主页服务器
+# （见 README：「零第三方依赖：仅使用 Python 标准库」）。
+#
+# 升级到 Python 3.13 后唯一失效的是标准库中的 cgi 模块：
+#   server.py 用 cgi.FieldStorage 解析文件上传（第 1718、2144 行），
+#   而 cgi 已在 Python 3.13 被 PEP 594 正式移除（import cgi -> ModuleNotFoundError）。
+#
+# legacy-cgi 是官方文档推荐的 cgi/cgitb fork（模块名不变），
+# 装好后 server.py 的 `import cgi` 无需任何改动即可恢复。
+#
+# 使用 python_version 标记：仅在 Python 3.13+ 安装该包；
+# 在 3.12 及以下仍使用内置 cgi，二者互不冲突、互不影响。
+# 其余所有 import（json / sqlite3 / tkinter / http.server / hashlib ...）
+# 均为标准库，无需 pip 安装。
+
+legacy-cgi==2.6.4; python_version >= "3.13"
