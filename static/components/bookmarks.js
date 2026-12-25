@@ -700,11 +700,22 @@ class BookmarksManager {
         this.load();
     }
 
-    toggleEditBookmarks() {
-        this.editingBookmarks = !this.editingBookmarks;
+    setEditBookmarks(enabled) {
+        this.editingBookmarks = !!enabled;
         const btn = document.getElementById('btn-edit-bookmarks');
         if (btn) btn.textContent = this.editingBookmarks ? '完成' : '= 排序';
         this.render();
+    }
+
+    toggleEditBookmarks() {
+        this.setEditBookmarks(!this.editingBookmarks);
+    }
+
+    /** 右键菜单「排序整理」：进入排序模式；已在排序模式时保持当前状态。 */
+    enterSortMode() {
+        if (this.editingBookmarks) return;
+        this.setEditBookmarks(true);
+        this.app.showToast('已进入排序整理模式，拖拽可调整顺序');
     }
 
     bindBookmarkImport() {
@@ -1072,6 +1083,8 @@ class BookmarksManager {
                     this.pinBookmark(b, 'top');
                 } else if (action === 'pin-bottom') {
                     this.pinBookmark(b, 'bottom');
+                } else if (action === 'sort-organize') {
+                    this.enterSortMode();
                 } else if (action === 'delete') {
                     this.deleteBookmark(b.id);
                 }
